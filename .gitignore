@@ -1,0 +1,17 @@
+build/
+cmake-build-*/
+.DS_Store
+*.onnx
+*.tflite
+*.mnn
+*.engine
+*.trt
+*.npy
+models/tf_saved_model/
+firmware/*/build/
+firmware/*/sdkconfig
+firmware/*/sdkconfig.old
+__pycache__/
+*.pyc
+.vscode/
+.idea/
