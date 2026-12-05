@@ -3,6 +3,7 @@ cmake-build-*/
 .DS_Store
 *.onnx
 *.tflite
+!firmware/esp32s3_dual/main/model/*.tflite
 *.mnn
 *.engine
 *.trt

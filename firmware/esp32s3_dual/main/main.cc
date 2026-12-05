@@ -6,7 +6,7 @@
 #include <new>
 
 #include "camera_pins.h"
-#include "driver/uart.h"
+#include "driver/usb_serial_jtag.h"
 #include "esp_camera.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -22,8 +22,8 @@
 
 namespace {
 
-constexpr uart_port_t kUart = UART_NUM_0;
-constexpr int kUartRxBufferBytes = 128 * 1024;
+constexpr int kUsbRxBufferBytes = 128 * 1024;
+constexpr int kUsbTxBufferBytes = 64 * 1024;
 constexpr int kMaxImageBytes = 160 * 160 * 3;  // 76,800 B
 
 extern const uint8_t kIn2ModelStart[]
@@ -31,13 +31,13 @@ extern const uint8_t kIn2ModelStart[]
 extern const uint8_t kIn2ModelEnd[]
     asm("_binary_mcunet_256kb_1mb_imagenet_tflite_end");
 
-extern const uint8_t kVwwModelStart[]
-    asm("_binary_mcunet_vww1_tflite_start");
-extern const uint8_t kVwwModelEnd[]
-    asm("_binary_mcunet_vww1_tflite_end");
+extern const uint8_t kDcr2ModelStart[]
+    asm("_binary_dcr2_path0_imagenet_tflite_start");
+extern const uint8_t kDcr2ModelEnd[]
+    asm("_binary_dcr2_path0_imagenet_tflite_end");
 
 enum class ModelId : uint8_t {
-  kVww = 0,
+  kDcr2 = 0,
   kIn2 = 1,
 };
 
@@ -53,7 +53,7 @@ struct ModelMeta {
 };
 
 const ModelMeta kModels[2] = {
-    {ModelId::kVww, "vww", "mcunet-vww1", kVwwModelStart, kVwwModelEnd, 80, 80, 2},
+    {ModelId::kDcr2, "dcr2", "dcr2-path0", kDcr2ModelStart, kDcr2ModelEnd, 160, 160, 1000},
     {ModelId::kIn2, "in2", "mcunet-in2", kIn2ModelStart, kIn2ModelEnd, 160, 160, 1000},
 };
 
@@ -69,10 +69,14 @@ ModelId g_active_model = ModelId::kIn2;
 bool g_camera_ready = false;
 
 int8_t* g_rx_image = nullptr;
-int8_t* g_async_infer_buf = nullptr;     // Core 0 喂给 Core 1 的共享推理输入缓冲
-constexpr int kPrevW = 200;
-constexpr int kPrevH = 150;
-uint8_t* g_preview_rgb565 = nullptr;     // 200x150 清晰高速预览缓冲（兼顾锐度与 ~10+ FPS）
+constexpr int kCamW = 640;
+constexpr int kCamH = 480;
+constexpr size_t kMaxAsyncJpgBytes = 64 * 1024;
+uint8_t* g_async_jpg_buf = nullptr;      // Core 0 只拷 ~8KB 压缩 JPEG，零阻塞消除抽搐！
+size_t g_async_jpg_len = 0;
+int g_async_jpg_w = kCamW;
+int g_async_jpg_h = kCamH;
+uint8_t* g_decode_rgb888 = nullptr;      // VGA RGB888 解码缓冲（仅供 Core 1 使用，放在 PSRAM）
 
 SemaphoreHandle_t g_uart_tx_mutex = nullptr;
 SemaphoreHandle_t g_model_mutex = nullptr;
@@ -86,16 +90,20 @@ const ModelMeta& CurrentMeta() {
   return kModels[static_cast<int>(g_active_model)];
 }
 
-// 线程安全的串口发送：一整帧发完才放锁，彻底杜绝双核粘包
+// 线程安全的原生 USB OTG 发送：等待完整发完，不中途截断破坏 JPEG 帧
 void SendBytesLocked(const void* data, size_t len) {
   const auto* ptr = static_cast<const uint8_t*>(data);
   size_t sent = 0;
-  while (sent < len) {
-    int n = uart_write_bytes(kUart, ptr + sent, len - sent);
-    if (n <= 0) break;
-    sent += static_cast<size_t>(n);
+  int retries = 0;
+  while (sent < len && retries < 20) {
+    int n = usb_serial_jtag_write_bytes(ptr + sent, len - sent, pdMS_TO_TICKS(100));
+    if (n > 0) {
+      sent += static_cast<size_t>(n);
+      retries = 0;
+    } else {
+      retries++;
+    }
   }
-  uart_wait_tx_done(kUart, pdMS_TO_TICKS(2000));
 }
 
 void SendText(const char* text) {
@@ -114,17 +122,10 @@ void SendJpegFrame(const uint8_t* jpg_buf, size_t jpg_len) {
 }
 
 void InitSerial() {
-  uart_config_t config = {};
-  config.baud_rate = 460800;
-  config.data_bits = UART_DATA_8_BITS;
-  config.parity = UART_PARITY_DISABLE;
-  config.stop_bits = UART_STOP_BITS_1;
-  config.flow_ctrl = UART_HW_FLOWCTRL_DISABLE;
-  config.source_clk = UART_SCLK_DEFAULT;
-  uart_driver_delete(kUart);
-  ESP_ERROR_CHECK(uart_driver_install(kUart, kUartRxBufferBytes, 0, 0, nullptr, 0));
-  ESP_ERROR_CHECK(uart_param_config(kUart, &config));
-  ESP_ERROR_CHECK(uart_set_pin(kUart, 43, 44, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+  usb_serial_jtag_driver_config_t cfg = USB_SERIAL_JTAG_DRIVER_CONFIG_DEFAULT();
+  cfg.rx_buffer_size = kUsbRxBufferBytes;
+  cfg.tx_buffer_size = kUsbTxBufferBytes;
+  ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&cfg));
 }
 
 bool InitCamera() {
@@ -149,9 +150,9 @@ bool InitCamera() {
   cfg.xclk_freq_hz = 20000000;
   cfg.ledc_timer = LEDC_TIMER_0;
   cfg.ledc_channel = LEDC_CHANNEL_0;
-  cfg.pixel_format = PIXFORMAT_RGB565;
-  cfg.frame_size = FRAMESIZE_QVGA;  // 320x240 原生稳定采集
-  cfg.jpeg_quality = 12;
+  cfg.pixel_format = PIXFORMAT_JPEG;
+  cfg.frame_size = FRAMESIZE_VGA;         // 640x480 硬件全彩 JPEG 直出
+  cfg.jpeg_quality = 12;                  // 兼顾高清锐度与稳定体积 (~8-12 KB/帧)
   cfg.fb_count = 3;
   cfg.fb_location = CAMERA_FB_IN_PSRAM;
   cfg.grab_mode = CAMERA_GRAB_LATEST;
@@ -162,13 +163,16 @@ bool InitCamera() {
 
   sensor_t* s = esp_camera_sensor_get();
   if (s != nullptr) {
+    s->set_hmirror(s, 1);                 // 面对镜头自然镜像
     s->set_whitebal(s, 1);
     s->set_awb_gain(s, 1);
     s->set_exposure_ctrl(s, 1);
     s->set_aec2(s, 1);
+    s->set_ae_level(s, 1);                // 室内略提亮
     s->set_gain_ctrl(s, 1);
-    s->set_gainceiling(s, GAINCEILING_8X);  // 拉高最大增益以缩短快门，大幅减少室内拖影
-    s->set_sharpness(s, 2);                 // 硬件锐化，减少模糊感
+    s->set_gainceiling(s, GAINCEILING_4X);
+    s->set_sharpness(s, 1);
+    s->set_contrast(s, 1);
     s->set_lenc(s, 1);
   }
 
@@ -205,7 +209,7 @@ bool LoadModelLocked(ModelId id) {
       input->type != kTfLiteInt8 || output->type != kTfLiteInt8 ||
       input->dims->size != 4 || input->dims->data[1] != meta.height ||
       input->dims->data[2] != meta.width || input->dims->data[3] != 3 ||
-      output->dims->size != 2 || output->dims->data[1] != meta.num_classes) {
+      output->bytes != static_cast<size_t>(meta.num_classes)) {
     return false;
   }
 
@@ -226,7 +230,7 @@ void SendDeviceInfo() {
            "INFO board=ESP32-S3-N16R8 cpu_mhz=240 runtime=TFLM-ESP-NN-DualCore camera=%s\n",
            g_camera_ready ? "ready" : "none");
   SendText(buf);
-  SendText("CAPS dual_model=vww,in2 esp_camera=1 async_stream=1 uart_img=1 switch_cmd=A55A02\n");
+  SendText("CAPS dual_model=dcr2,in2 esp_camera=1 async_stream=1 uart_img=1 switch_cmd=A55A02\n");
   snprintf(buf, sizeof(buf),
            "MODEL id=%s name=%s input=%dx%dx3 classes=%d model_bytes=%lu arena_used_kb=%u\n",
            meta.key, meta.name, meta.width, meta.height, meta.num_classes,
@@ -234,33 +238,10 @@ void SendDeviceInfo() {
   SendText(buf);
 }
 
-void SendInferenceResult(ModelId model_id, int64_t elapsed_us, bool ascii_vww) {
+void SendInferenceResult(ModelId model_id, int64_t elapsed_us, bool /*ascii_mode*/) {
   const uint16_t infer_ms = static_cast<uint16_t>(
       std::min<int64_t>(65535, elapsed_us / 1000));
-
-  if (model_id == ModelId::kVww) {
-    const int ns = static_cast<int>(g_output->data.int8[0]);
-    const int ps = static_cast<int>(g_output->data.int8[1]);
-    if (ascii_vww) {
-      // 摄像头/实时流模式统一用干净的 ASCII 行，绝不和 JPEG 二进制粘包！
-      char line[128];
-      snprintf(line, sizeof(line), "VWW person=%d no_person=%d infer_ms=%u\n",
-               ps, ns, static_cast<unsigned>(infer_ms));
-      SendText(line);
-    } else {
-      uint8_t resp[6];
-      resp[0] = static_cast<uint8_t>(ns + 128);
-      resp[1] = static_cast<uint8_t>(ps + 128);
-      resp[2] = static_cast<uint8_t>(infer_ms & 0xFF);
-      resp[3] = static_cast<uint8_t>((infer_ms >> 8) & 0xFF);
-      resp[4] = 0xCC;
-      resp[5] = 0xDD;
-      xSemaphoreTake(g_uart_tx_mutex, portMAX_DELAY);
-      SendBytesLocked(resp, sizeof(resp));
-      xSemaphoreGive(g_uart_tx_mutex);
-    }
-    return;
-  }
+  const ModelMeta& meta = kModels[static_cast<int>(model_id)];
 
   int best[5] = {-1, -1, -1, -1, -1};
   for (int c = 0; c < 1000; ++c) {
@@ -273,9 +254,10 @@ void SendInferenceResult(ModelId model_id, int64_t elapsed_us, bool ascii_vww) {
       }
     }
   }
-  char line[220];
+  char line[240];
   snprintf(line, sizeof(line),
-           "IN2 top1=%d score=%d top5=%d,%d,%d,%d,%d top5_scores=%d,%d,%d,%d,%d infer_ms=%u\n",
+           "IN2 model=%s top1=%d score=%d top5=%d,%d,%d,%d,%d top5_scores=%d,%d,%d,%d,%d infer_ms=%u\n",
+           meta.key,
            best[0], static_cast<int>(g_output->data.int8[best[0]]),
            best[0], best[1], best[2], best[3], best[4],
            static_cast<int>(g_output->data.int8[best[0]]),
@@ -287,25 +269,28 @@ void SendInferenceResult(ModelId model_id, int64_t elapsed_us, bool ascii_vww) {
   SendText(line);
 }
 
-// 从 QVGA RGB565 中心裁剪并缩放成 INT8(-128) 模型输入
-void ConvertRgb565ToInt8(const camera_fb_t* fb, int dst_w, int dst_h, int8_t* dst_int8) {
-  const int src_w = fb->width;
-  const int src_h = fb->height;
+// 将硬件 JPEG 字节流解码为 RGB888 并中心裁剪缩放为 INT8(-128) 模型输入（运行在 Core 1，不阻塞视频流）
+bool DecodeJpegBytesToInt8(const uint8_t* jpg_buf, size_t jpg_len, int src_w, int src_h,
+                           int dst_w, int dst_h, int8_t* dst_int8) {
+  if (!g_decode_rgb888 || jpg_buf == nullptr || jpg_len == 0) return false;
+  if (!fmt2rgb888(jpg_buf, jpg_len, PIXFORMAT_JPEG, g_decode_rgb888)) {
+    return false;
+  }
+  if (src_w <= 0) src_w = kCamW;
+  if (src_h <= 0) src_h = kCamH;
   const int crop = std::min(src_w, src_h);
   const int x0 = (src_w - crop) / 2;
   const int y0 = (src_h - crop) / 2;
-  const uint8_t* src = fb->buf;
 
+  // fmt2rgb888 输出 BGR888 字节序，转换为模型所需的 RGB INT8(-128)
   for (int y = 0; y < dst_h; ++y) {
     const int sy = y0 + (y * crop) / dst_h;
     for (int x = 0; x < dst_w; ++x) {
       const int sx = x0 + (x * crop) / dst_w;
-      const int src_idx = (sy * src_w + sx) * 2;
-      const uint8_t hi = src[src_idx];
-      const uint8_t lo = src[src_idx + 1];
-      const uint8_t r = hi & 0xF8;
-      const uint8_t g = static_cast<uint8_t>(((hi & 0x07) << 5) | ((lo & 0xE0) >> 3));
-      const uint8_t b = static_cast<uint8_t>((lo & 0x1F) << 3);
+      const int src_idx = (sy * src_w + sx) * 3;
+      const uint8_t b = g_decode_rgb888[src_idx + 0];
+      const uint8_t g = g_decode_rgb888[src_idx + 1];
+      const uint8_t r = g_decode_rgb888[src_idx + 2];
 
       const int out_idx = (y * dst_w + x) * 3;
       dst_int8[out_idx + 0] = static_cast<int8_t>(static_cast<int>(r) - 128);
@@ -313,34 +298,24 @@ void ConvertRgb565ToInt8(const camera_fb_t* fb, int dst_w, int dst_h, int8_t* ds
       dst_int8[out_idx + 2] = static_cast<int8_t>(static_cast<int>(b) - 128);
     }
   }
+  return true;
 }
 
-// 将 QVGA(320x240) 缩放至 200x150 RGB565，兼顾清晰度与高 FPS 串口带宽
-void DownsamplePreview(const camera_fb_t* fb, uint8_t* dst_rgb565) {
-  const uint16_t* src = reinterpret_cast<const uint16_t*>(fb->buf);
-  uint16_t* dst = reinterpret_cast<uint16_t*>(dst_rgb565);
-  for (int y = 0; y < kPrevH; ++y) {
-    const uint16_t* row = src + ((y * 240) / kPrevH) * 320;
-    uint16_t* out = dst + y * kPrevW;
-    for (int x = 0; x < kPrevW; ++x) {
-      out[x] = row[(x * 320) / kPrevW];
-    }
-  }
-}
-
-// Core 1 独立 AI 推理任务：与 Core 0 摄像头推流完全并行，不阻塞画面！
+// Core 1 独立 AI 推理任务：JPEG 解码 + TFLM 推理全在 Core 1 完成，Core 0 视频推流 100% 零抽搐！
 void InferenceTask(void*) {
   while (true) {
     if (xSemaphoreTake(g_infer_sem, portMAX_DELAY) != pdTRUE) continue;
 
     xSemaphoreTake(g_model_mutex, portMAX_DELAY);
     const ModelId target = g_infer_buf_model.load();
-    if (target == g_active_model && g_interpreter != nullptr) {
+    if (target == g_active_model && g_interpreter != nullptr && g_async_jpg_len > 0) {
       const ModelMeta& meta = CurrentMeta();
-      memcpy(g_input->data.int8, g_async_infer_buf, meta.width * meta.height * 3);
-      const int64_t start_us = esp_timer_get_time();
-      if (g_interpreter->Invoke() == kTfLiteOk) {
-        SendInferenceResult(g_active_model, esp_timer_get_time() - start_us, true);
+      if (DecodeJpegBytesToInt8(g_async_jpg_buf, g_async_jpg_len, g_async_jpg_w, g_async_jpg_h,
+                                meta.width, meta.height, g_input->data.int8)) {
+        const int64_t start_us = esp_timer_get_time();
+        if (g_interpreter->Invoke() == kTfLiteOk) {
+          SendInferenceResult(g_active_model, esp_timer_get_time() - start_us, true);
+        }
       }
     }
     xSemaphoreGive(g_model_mutex);
@@ -348,7 +323,7 @@ void InferenceTask(void*) {
   }
 }
 
-// Core 0 实时摄像头推流任务：以 ~10 FPS 流畅推送画面，空闲时喂帧给 Core 1 推理
+// Core 0 实时摄像头推流任务：仅做硬件 JPEG 透传与 8KB 内存拷贝，恒定 20-25 FPS 丝滑无卡顿
 void StreamTask(void*) {
   while (true) {
     if (!g_stream_active.load() || !g_camera_ready) {
@@ -358,33 +333,29 @@ void StreamTask(void*) {
 
     camera_fb_t* fb = esp_camera_fb_get();
     if (fb == nullptr) {
-      vTaskDelay(pdMS_TO_TICKS(20));
+      vTaskDelay(pdMS_TO_TICKS(10));
       continue;
     }
 
-    // 若 Core 1 当前空闲，立刻把本帧缩放喂给 Core 1 并唤醒推理（不阻塞推流！）
-    if (!g_infer_busy.load()) {
-      const ModelId mid = g_active_model;
-      const ModelMeta& meta = kModels[static_cast<int>(mid)];
-      ConvertRgb565ToInt8(fb, meta.width, meta.height, g_async_infer_buf);
-      g_infer_buf_model.store(mid);
+    // 硬件直出 640x480 全彩 JPEG 直接通过原生 USB 发送
+    if (fb->buf != nullptr && fb->len > 0) {
+      SendJpegFrame(fb->buf, fb->len);
+    }
+
+    // 若 Core 1 空闲，只做一次 ~0.1ms 的 JPEG 拷贝，把耗时解码彻底甩给 Core 1！
+    if (!g_infer_busy.load() && fb->buf != nullptr && fb->len > 0 && fb->len <= kMaxAsyncJpgBytes) {
+      memcpy(g_async_jpg_buf, fb->buf, fb->len);
+      g_async_jpg_len = fb->len;
+      g_async_jpg_w = fb->width > 0 ? static_cast<int>(fb->width) : kCamW;
+      g_async_jpg_h = fb->height > 0 ? static_cast<int>(fb->height) : kCamH;
+      g_infer_buf_model.store(g_active_model);
       g_infer_busy.store(true);
       xSemaphoreGive(g_infer_sem);
     }
 
-    // 200x150 quality=65（锐利清晰，单帧 ~2.4KB，冲刺极限 FPS）
-    DownsamplePreview(fb, g_preview_rgb565);
     esp_camera_fb_return(fb);
-
-    uint8_t* jpg_buf = nullptr;
-    size_t jpg_len = 0;
-    if (fmt2jpg(g_preview_rgb565, kPrevW * kPrevH * 2, kPrevW, kPrevH,
-                PIXFORMAT_RGB565, 65, &jpg_buf, &jpg_len) &&
-        jpg_buf != nullptr && jpg_len > 0) {
-      SendJpegFrame(jpg_buf, jpg_len);
-      free(jpg_buf);
-    }
-    vTaskDelay(1);
+    // 轻量节拍：冲刺 22-25 FPS 同时保持 USB 零丢帧
+    vTaskDelay(pdMS_TO_TICKS(12));
   }
 }
 
@@ -401,17 +372,16 @@ void HandleSingleCameraCapture() {
 
   xSemaphoreTake(g_model_mutex, portMAX_DELAY);
   const ModelMeta& meta = CurrentMeta();
-  ConvertRgb565ToInt8(fb, meta.width, meta.height, g_input->data.int8);
-
-  uint8_t* jpg_buf = nullptr;
-  size_t jpg_len = 0;
-  const bool ok_jpg = fmt2jpg(fb->buf, fb->len, fb->width, fb->height,
-                              PIXFORMAT_RGB565, 65, &jpg_buf, &jpg_len);
+  if (fb->buf != nullptr && fb->len > 0) {
+    SendJpegFrame(fb->buf, fb->len);
+  }
+  const bool ok_dec = DecodeJpegBytesToInt8(
+      fb->buf, fb->len, fb->width, fb->height, meta.width, meta.height, g_input->data.int8);
   esp_camera_fb_return(fb);
-
-  if (ok_jpg && jpg_buf != nullptr && jpg_len > 0) {
-    SendJpegFrame(jpg_buf, jpg_len);
-    free(jpg_buf);
+  if (!ok_dec) {
+    xSemaphoreGive(g_model_mutex);
+    SendText("FAIL jpeg_decode\n");
+    return;
   }
 
   const int64_t start_us = esp_timer_get_time();
@@ -459,7 +429,7 @@ void PollSerial() {
   static int64_t last_byte_us = 0;
 
   uint8_t byte = 0;
-  if (uart_read_bytes(kUart, &byte, 1, pdMS_TO_TICKS(15)) != 1) {
+  if (usb_serial_jtag_read_bytes(&byte, 1, pdMS_TO_TICKS(15)) != 1) {
     if (state != State::kIdle && (esp_timer_get_time() - last_byte_us > 1500000)) {
       state = State::kIdle;
       img_index = 0;
@@ -533,7 +503,7 @@ void PollSerial() {
 
     case State::kWaitSwitchArg: {
       state = State::kIdle;
-      ModelId target = (byte == 0x00) ? ModelId::kVww : ModelId::kIn2;
+      ModelId target = (byte == 0x00) ? ModelId::kDcr2 : ModelId::kIn2;
       xSemaphoreTake(g_model_mutex, portMAX_DELAY);
       const bool ok = LoadModelLocked(target);
       const ModelMeta& meta = CurrentMeta();
@@ -581,9 +551,9 @@ extern "C" void app_main() {
   constexpr uint32_t psram_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
   g_arena = static_cast<uint8_t*>(heap_caps_aligned_alloc(16, g_arena_bytes, psram_caps));
   g_rx_image = static_cast<int8_t*>(heap_caps_malloc(kMaxImageBytes, psram_caps));
-  g_async_infer_buf = static_cast<int8_t*>(heap_caps_malloc(kMaxImageBytes, psram_caps));
-  g_preview_rgb565 = static_cast<uint8_t*>(heap_caps_malloc(kPrevW * kPrevH * 2, psram_caps));
-  if (!g_arena || !g_rx_image || !g_async_infer_buf || !g_preview_rgb565) {
+  g_async_jpg_buf = static_cast<uint8_t*>(heap_caps_malloc(kMaxAsyncJpgBytes, psram_caps));
+  g_decode_rgb888 = static_cast<uint8_t*>(heap_caps_malloc(kCamW * kCamH * 3, psram_caps));
+  if (!g_arena || !g_rx_image || !g_async_jpg_buf || !g_decode_rgb888) {
     SendText("FAIL psram_alloc\n");
     while (true) vTaskDelay(pdMS_TO_TICKS(1000));
   }

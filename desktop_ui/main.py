@@ -1,72 +1,65 @@
-"""MCUNet Studio: dual-model (VWW / ImageNet IN2) & ESP32 camera inference workbench."""
+"""MCUNet Studio: modern dark-theme English desktop console for ESP32-S3 dual-model ImageNet-1K."""
 import csv
 import datetime
-import importlib.util
-import io
 import json
 from pathlib import Path
 import struct
 import sys
+import threading
 import time
 
 from PIL import Image, ImageOps
 import serial
 from serial import SerialException
 from serial.tools import list_ports
-from PySide6.QtCore import Qt, QTimer, Signal, QRectF, QSize
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap, QTextCursor
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QColor, QImage, QPixmap, QTextCursor
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFileDialog, QFrame,
-    QHBoxLayout, QHeaderView, QLabel, QMainWindow, QMessageBox, QProgressBar,
-    QPushButton, QSizePolicy, QStackedWidget, QTabWidget, QTableWidget,
-    QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget, QSplitter,
+    QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QHeaderView,
+    QLabel, QMainWindow, QMessageBox, QProgressBar, QPushButton, QSizePolicy,
+    QSplitter, QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit,
+    QVBoxLayout, QWidget,
 )
 
-HEADER, RESP_MAGIC = b'\xaa\xbb', b'\xcc\xdd'
+HEADER = b'\xaa\xbb'
 CMD_INFO = b'\xa5\x5a\x01'
-CMD_SWITCH_VWW = b'\xa5\x5a\x02\x00'
+CMD_SWITCH_DCR2 = b'\xa5\x5a\x02\x00'
 CMD_SWITCH_IN2 = b'\xa5\x5a\x02\x01'
 CMD_ESP_CAM_CAPTURE = b'\xa5\x5a\x03'
 CMD_ESP_STREAM_ON = b'\xa5\x5a\x05\x01'
 CMD_ESP_STREAM_OFF = b'\xa5\x5a\x05\x00'
 
-IMG_EXTS = {'.png', '.jpg', '.jpeg', '.bmp', '.gif'}
+IMG_EXTS = {'.png', '.jpg', '.jpeg', '.bmp', '.webp'}
+DEFAULT_DEMO_DIR = Path('/Users/lljk/Desktop/FYP/dcr2_demo16/demo16/inputs_rgb160')
 
 MODEL_PROFILES = {
-    'vww': {
-        'id': 'vww',
-        'name': 'VWW 有人检测 (80×80)',
-        'short': 'VWW',
-        'w': 80,
-        'h': 80,
-        'ch': 3,
-        'size': 80 * 80 * 3,
-        'switch_cmd': CMD_SWITCH_VWW,
-    },
     'in2': {
         'id': 'in2',
-        'name': 'ImageNet IN2 千类识别 (160×160)',
+        'name': 'MCUNet-in2',
+        'subtitle': 'Baseline · Full Width',
         'short': 'IN2',
         'w': 160,
         'h': 160,
-        'ch': 3,
-        'size': 160 * 160 * 3,
+        'arena_kb': '529 KB',
         'switch_cmd': CMD_SWITCH_IN2,
+        'accent': '#38bdf8',
+        'accent_dark': '#0284c7',
+        'pill_bg': 'rgba(56, 189, 248, 0.16)',
+    },
+    'dcr2': {
+        'id': 'dcr2',
+        'name': 'DCR2',
+        'subtitle': 'Dynamic Channel · Path 0',
+        'short': 'DCR2',
+        'w': 160,
+        'h': 160,
+        'arena_kb': '467 KB',
+        'switch_cmd': CMD_SWITCH_DCR2,
+        'accent': '#2dd4bf',
+        'accent_dark': '#0d9488',
+        'pill_bg': 'rgba(45, 212, 191, 0.16)',
     },
 }
-
-MODES = {
-    'single': '单张图片',
-    'folder': '文件夹',
-    'loop': '循环测试',
-    'camera': 'Mac摄像头',
-    'esp_cam_once': 'ESP32拍照',
-    'esp_cam_live': 'ESP32实时摄像头',
-    'benchmark': '推理基准',
-    'selftest': '设备自检',
-}
-
-CSV_FIELDS = ['timestamp', 'model', 'mode', 'image', 'result', 'scores', 'infer_ms', 'round_trip_ms']
 
 
 def load_imagenet_labels():
@@ -84,9 +77,9 @@ def load_imagenet_labels():
 IMAGENET_LABELS = load_imagenet_labels()
 
 
-def format_imagenet_label(class_id):
+def format_label(class_id):
     if 0 <= class_id < len(IMAGENET_LABELS):
-        return f'{IMAGENET_LABELS[class_id]} (#{class_id})'
+        return IMAGENET_LABELS[class_id]
     return f'class_{class_id}'
 
 
@@ -97,7 +90,7 @@ def checksum(data):
     return c & 0xFFFF
 
 
-def preprocess(path, width, height):
+def preprocess(path, width=160, height=160):
     with Image.open(path) as image:
         image = ImageOps.exif_transpose(image).convert('RGB').resize(
             (width, height), Image.Resampling.BILINEAR
@@ -107,20 +100,6 @@ def preprocess(path, width, height):
 
 def packet(data):
     return HEADER + data + struct.pack('<H', checksum(data))
-
-
-def parse_vww_resp(buf):
-    if len(buf) < 6 or buf[4:6] != RESP_MAGIC:
-        return None
-    return {
-        'kind': 'vww',
-        'ps': buf[1] - 128,
-        'ns': buf[0] - 128,
-        'det': buf[1] > buf[0],
-        'raw0': buf[0],
-        'raw1': buf[1],
-        'infer_ms': int.from_bytes(buf[2:4], 'little'),
-    }
 
 
 def parse_in2_line(payload):
@@ -143,6 +122,7 @@ def parse_in2_line(payload):
     infer_ms = int(values.get('infer_ms', '0'))
     return {
         'kind': 'in2',
+        'model': values.get('model', ''),
         'top1': top1,
         'score': score,
         'top5': top5[:5],
@@ -151,868 +131,921 @@ def parse_in2_line(payload):
     }
 
 
-def text(value, name=None):
-    label = QLabel(value)
-    if name:
-        label.setObjectName(name)
-    return label
+MODERN_DARK_QSS = """
+QMainWindow, QWidget {
+    background-color: #090d16;
+    color: #e2e8f0;
+    font-family: "SF Pro Display", "SF Pro Text", "Inter", -apple-system, "Helvetica Neue", sans-serif;
+    font-size: 13px;
+}
+QFrame#panel {
+    background-color: #111827;
+    border: 1px solid #1f2937;
+    border-radius: 16px;
+}
+QFrame#kpiCard {
+    background-color: #0c1220;
+    border: 1px solid #1e293b;
+    border-radius: 12px;
+}
+QFrame#segShell {
+    background-color: #0b1120;
+    border: 1px solid #1e293b;
+    border-radius: 19px;
+}
+QLabel#brandTitle {
+    font-size: 15px;
+    font-weight: 700;
+    color: #f8fafc;
+    letter-spacing: 0.2px;
+}
+QLabel#sectionTitle {
+    font-size: 12px;
+    font-weight: 700;
+    color: #94a3b8;
+    letter-spacing: 1.0px;
+}
+QLabel#muted {
+    color: #64748b;
+    font-size: 12px;
+}
+QLabel#kpiLabel {
+    color: #64748b;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.9px;
+}
+QLabel#kpiVal {
+    color: #f8fafc;
+    font-size: 20px;
+    font-weight: 700;
+}
+QComboBox {
+    background-color: #0f172a;
+    border: 1px solid #263244;
+    border-radius: 10px;
+    padding: 6px 12px;
+    color: #e2e8f0;
+    min-height: 20px;
+}
+QComboBox:hover {
+    border-color: #3b4b63;
+}
+QComboBox::drop-down {
+    border: none;
+    width: 22px;
+}
+QComboBox QAbstractItemView {
+    background-color: #0f172a;
+    color: #e2e8f0;
+    border: 1px solid #263244;
+    selection-background-color: #1e293b;
+    outline: none;
+}
+QPushButton {
+    background-color: #172033;
+    border: 1px solid #273449;
+    border-radius: 10px;
+    padding: 8px 15px;
+    font-weight: 600;
+    color: #e2e8f0;
+}
+QPushButton:hover {
+    background-color: #1e2a42;
+    border-color: #3b4e6b;
+}
+QPushButton:pressed {
+    background-color: #121a2a;
+}
+QPushButton:disabled {
+    color: #475569;
+    background-color: #0f1624;
+    border-color: #1a2436;
+}
+QPushButton#primary {
+    background-color: #0284c7;
+    border: 1px solid #38bdf8;
+    color: #ffffff;
+}
+QPushButton#primary:hover {
+    background-color: #0369a1;
+}
+QPushButton#tealBtn {
+    background-color: #0d9488;
+    border: 1px solid #2dd4bf;
+    color: #ffffff;
+}
+QPushButton#tealBtn:hover {
+    background-color: #0f766e;
+}
+QPushButton#danger {
+    background-color: #b91c1c;
+    border: 1px solid #ef4444;
+    color: #ffffff;
+}
+QPushButton#danger:hover {
+    background-color: #991b1b;
+}
+QPushButton#ghost {
+    background-color: transparent;
+    border: 1px solid #263244;
+    color: #94a3b8;
+    padding: 6px 12px;
+}
+QPushButton#ghost:hover {
+    color: #f8fafc;
+    border-color: #475569;
+    background-color: #162032;
+}
+QPushButton#segBtn {
+    border: none;
+    border-radius: 15px;
+    padding: 6px 16px;
+    font-size: 12.5px;
+    font-weight: 700;
+    background-color: transparent;
+    color: #94a3b8;
+}
+QPushButton#segBtn:hover {
+    color: #f8fafc;
+}
+QProgressBar {
+    border: none;
+    border-radius: 3px;
+    background-color: #1e293b;
+    height: 6px;
+}
+QProgressBar::chunk {
+    border-radius: 3px;
+    background-color: #38bdf8;
+}
+QTabWidget::pane {
+    border: none;
+    background: transparent;
+}
+QTabBar::tab {
+    background: transparent;
+    color: #64748b;
+    padding: 6px 14px;
+    font-weight: 600;
+    border-bottom: 2px solid transparent;
+}
+QTabBar::tab:selected {
+    color: #f8fafc;
+    border-bottom: 2px solid #38bdf8;
+}
+QTableWidget {
+    background-color: #0c1220;
+    border: 1px solid #1e293b;
+    border-radius: 10px;
+    gridline-color: transparent;
+    alternate-background-color: #0f172a;
+    selection-background-color: #1e293b;
+    color: #e2e8f0;
+    outline: none;
+}
+QTableWidget::item {
+    padding: 6px 10px;
+    border-bottom: 1px solid #162032;
+}
+QHeaderView::section {
+    background-color: #111827;
+    color: #64748b;
+    border: none;
+    border-bottom: 1px solid #1f2937;
+    padding: 7px 10px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+}
+QTextEdit {
+    background-color: #0c1220;
+    border: 1px solid #1e293b;
+    border-radius: 10px;
+    color: #94a3b8;
+    font-family: "SF Mono", Menlo, monospace;
+    font-size: 11.5px;
+    padding: 6px;
+}
+QSplitter::handle {
+    background: transparent;
+}
+QScrollBar:vertical {
+    background: transparent;
+    width: 7px;
+    margin: 2px 0;
+}
+QScrollBar::handle:vertical {
+    background: #273449;
+    border-radius: 3px;
+    min-height: 24px;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+}
+"""
 
 
-def button(value, slot, kind=None):
-    result = QPushButton(value)
-    result.setCursor(Qt.PointingHandCursor)
-    if kind:
-        result.setObjectName(kind)
-    result.clicked.connect(slot)
-    return result
-
-
-def card():
-    result = QFrame()
-    result.setObjectName('card')
-    layout = QVBoxLayout(result)
-    layout.setContentsMargins(22, 20, 22, 20)
-    layout.setSpacing(10)
-    return result, layout
-
-
-class Preview(QWidget):
-    dropped = Signal(str)
-    browse = Signal()
-
-    def __init__(self):
-        super().__init__()
-        self.image = QPixmap()
-        self.dragging = False
+class CinemaPreview(QLabel):
+    def __init__(self, on_file):
+        super().__init__('Drop an ImageNet photo here\nor launch Live Camera below')
+        self._on_file = on_file
+        self.setAlignment(Qt.AlignCenter)
         self.setAcceptDrops(True)
-        self.setMinimumSize(300, 160)
+        self.setMinimumSize(420, 315)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.setCursor(Qt.PointingHandCursor)
-        self.setToolTip('点击选择图片，或将图片拖到这里（ESP32摄像头画面也在此显示）')
+        self.setStyleSheet(
+            'background-color: #05080f; border: 1px solid #1e293b; '
+            'border-radius: 14px; color: #475569; font-size: 13.5px;'
+        )
+        self._pix = None
 
-    def show_image(self, image):
-        image = image.convert('RGB')
-        qimage = QImage(
-            image.tobytes(), image.width, image.height, image.width * 3, QImage.Format_RGB888
-        ).copy()
-        self.image = QPixmap.fromImage(qimage)
-        self.update()
+        # Floating frosted overlay badge (top-left)
+        self.badge = QLabel('IDLE', self)
+        self.badge.setStyleSheet(
+            'background-color: rgba(15, 23, 42, 0.78); color: #94a3b8; '
+            'border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 10px; '
+            'padding: 4px 10px; font-size: 11px; font-weight: 700; letter-spacing: 0.6px;'
+        )
+        self.badge.adjustSize()
+        self.badge.move(14, 14)
 
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
-        painter.setBrush(QColor('#eaf8f5' if self.dragging else '#f4f7f9'))
-        painter.setPen(QPen(QColor('#15a58c' if self.dragging else '#dfe7ec'), 1, Qt.DashLine))
-        painter.drawRoundedRect(rect, 12, 12)
-        if not self.image.isNull():
-            scaled = self.image.scaled(
-                self.size() - QSize(24, 24), Qt.KeepAspectRatio, Qt.SmoothTransformation
+    def set_badge(self, text, live=False):
+        self.badge.setText(text)
+        if live:
+            self.badge.setStyleSheet(
+                'background-color: rgba(15, 118, 110, 0.82); color: #f0fdfa; '
+                'border: 1px solid rgba(45, 212, 191, 0.55); border-radius: 10px; '
+                'padding: 4px 10px; font-size: 11px; font-weight: 700; letter-spacing: 0.6px;'
             )
-            painter.drawPixmap(
-                (self.width() - scaled.width()) // 2,
-                (self.height() - scaled.height()) // 2,
-                scaled,
+        else:
+            self.badge.setStyleSheet(
+                'background-color: rgba(15, 23, 42, 0.78); color: #cbd5e1; '
+                'border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 10px; '
+                'padding: 4px 10px; font-size: 11px; font-weight: 700; letter-spacing: 0.6px;'
             )
-            return
-        painter.setFont(QFont('PingFang SC', 13))
-        painter.setPen(QColor('#72828f'))
-        painter.drawText(self.rect(), Qt.AlignCenter, '点击选择图片 / 拖拽图片 / 点击 ESP32 拍照')
+        self.badge.adjustSize()
+        self.badge.move(14, 14)
 
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self.browse.emit()
+    def set_pixmap_clean(self, pix):
+        self._pix = pix
+        self._refresh()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._refresh()
+
+    def _refresh(self):
+        if self._pix and not self._pix.isNull():
+            scaled = self._pix.scaled(
+                self.size(), Qt.KeepAspectRatio, Qt.FastTransformation
+            )
+            self.setPixmap(scaled)
 
     def dragEnterEvent(self, event):
-        if event.mimeData().hasUrls() and any(
-            Path(u.toLocalFile()).suffix.lower() in IMG_EXTS for u in event.mimeData().urls()
-        ):
-            self.dragging = True
-            self.update()
-            event.acceptProposedAction()
-
-    def dragLeaveEvent(self, event):
-        self.dragging = False
-        self.update()
+        if event.mimeData().hasUrls():
+            for u in event.mimeData().urls():
+                if Path(u.toLocalFile()).suffix.lower() in IMG_EXTS:
+                    event.acceptProposedAction()
+                    return
 
     def dropEvent(self, event):
-        self.dragging = False
-        self.update()
-        for url in event.mimeData().urls():
-            path = url.toLocalFile()
-            if Path(path).suffix.lower() in IMG_EXTS:
-                self.dropped.emit(path)
-                event.acceptProposedAction()
+        for u in event.mimeData().urls():
+            p = Path(u.toLocalFile())
+            if p.suffix.lower() in IMG_EXTS:
+                self._on_file(str(p))
                 break
 
 
-STYLE = '''
-QWidget { font-family: "PingFang SC", "Helvetica Neue"; font-size: 12px; color: #263544; }
-QMainWindow, QWidget#workspace { background: #f3f4f6; }
-QFrame#card { background: white; border: 1px solid #dce1e6; border-radius: 8px; }
-QLabel#sectionTitle { font-size: 14px; font-weight: 600; color: #243647; }
-QLabel#muted { font-size: 11px; color: #71808e; }
-QLabel#modelBadge { background: #e3f2ee; color: #196b59; border-radius: 4px; padding: 2px 8px; font-weight: 600; font-size: 11px; }
-QPushButton { background: white; border: 1px solid #cfd7de; border-radius: 5px; padding: 7px 12px; }
-QPushButton:hover { background: #eef2f5; border-color: #a2b0bc; }
-QPushButton:pressed { background: #dfe7ed; }
-QPushButton:disabled { background: #f6f7f8; border-color: #e2e6ea; color: #9aa5af; }
-QPushButton#primary { background: #247e6b; border-color: #247e6b; color: white; font-weight: 600; }
-QPushButton#primary:hover { background: #1c6959; }
-QPushButton#primary:disabled { background: #b2ccc4; border-color: #b2ccc4; color: white; }
-QPushButton#accent { background: #2b6cb0; border-color: #2b6cb0; color: white; font-weight: 600; }
-QPushButton#accent:hover { background: #235891; }
-QPushButton#accent:disabled { background: #b5cce3; border-color: #b5cce3; color: white; }
-QPushButton#danger { color: #ad4c52; }
-QPushButton#danger:disabled { color: #aab3ba; }
-QComboBox { background: white; border: 1px solid #cfd7de; border-radius: 5px; padding: 6px 10px; min-height: 18px; }
-QComboBox::drop-down { border: none; width: 20px; }
-QComboBox QAbstractItemView { background: white; color: #263544; selection-background-color: #e3eee9; }
-QProgressBar { background: #edf0f3; border: none; border-radius: 3px; max-height: 6px; min-height: 6px; }
-QProgressBar::chunk { background: #459782; border-radius: 3px; }
-QProgressBar#noPerson::chunk { background: #8297ae; }
-QProgressBar#subRank::chunk { background: #7f9db5; }
-QTabWidget::pane { border: none; background: white; }
-QTabBar::tab { background: transparent; color: #7d8994; padding: 3px 14px 9px 0; margin-right: 12px; }
-QTabBar::tab:selected { color: #247e6b; font-weight: 600; }
-QTableWidget { border: none; background: white; selection-background-color: #e7f1ec; selection-color: #263544; }
-QHeaderView::section { background: #f3f5f7; border: none; color: #667684; padding: 7px; font-size: 11px; }
-QTableWidget::item { padding: 5px; border-bottom: 1px solid #eef1f4; }
-QTextEdit { background: #f6f7f9; border: none; border-radius: 4px; font-family: Menlo; font-size: 10px; padding: 6px; }
-QCheckBox { font-size: 11px; color: #71808e; spacing: 5px; }
-QScrollBar:vertical { background: transparent; width: 8px; }
-QScrollBar::handle:vertical { background: #cbd3da; border-radius: 3px; min-height: 25px; }
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
-QToolTip { color: #263544; background: white; border: 1px solid #d2d9df; padding: 5px; }
-QSplitter::handle:vertical { background: #dfe6ea; height: 8px; }
-QSplitter::handle:vertical:hover { background: #247e6b; }
-'''
-
-
-class MainWindow(QMainWindow):
+class StudioWindow(QMainWindow):
     def __init__(self):
         super().__init__()
+        self.setWindowTitle('MCUNet Studio · ESP32-S3 Edge Vision Console')
+        self.resize(1180, 760)
+
         self.sp = None
         self.conn = False
         self.baud = 460800
         self.active_model = 'in2'
-        self.port_meta = {}
-        self.device_profile = {}
-        self.device_caps = {}
+        self.live_stream = False
+        self.pending = None
+        self.image_path = None
         self.rbuf = bytearray()
         self.cam_jpg_expected = 0
-        self.pending = None
-        self.info_pending = None
-        self.switch_pending = None
-        self.image_path = None
-        self.folder_imgs = []
-        self.folder_idx = 0
-        self.loop_data = None
-        self.stats = {'done': 0, 'person': 0, 'no_person': 0, 'err': 0, 'infer_sum': 0}
+        self.live_frame_count = 0
+        self.fps_frames = 0
+        self.fps_t0 = time.monotonic()
         self.history = []
-        self.bench_count = 0
-        self.bench_times = []
-        self.bench_source = '内置灰度测试图'
-        self._mode = None
-        self._cap = None
-        self._cam_frame = 0
-        self._esp_cam_frame = 0
-        self.recording = False
-        self.rec_file = None
-        self.rec_writer = None
 
-        self.setWindowTitle('MCUNet Studio · 双模型 & ESP32 摄像头推理工作台')
-        self.resize(1120, 800)
-        self.setMinimumSize(960, 720)
-        self._ui()
+        self._rx_lock = threading.Lock()
+        self._rx_stop = threading.Event()
+        self._rx_thread = None
+        self._latest_jpg = None
+        self._rx_lines = []
+        self._rx_error = None
 
-        self._rt = QTimer(self)
-        self._rt.setInterval(10)
-        self._rt.timeout.connect(self._read)
-        self._rt.start()
-
-        self._stimer = QTimer(self)
-        self._stimer.setInterval(600)
-        self._stimer.timeout.connect(self._tick)
-
+        self._build_ui()
+        self._apply_model_style('in2')
         self.refresh_ports()
-        self._apply_model_ui(self.active_model, send_to_board=False)
         self._sync_controls()
-        self._log('工作台已就绪：支持 VWW (80×80) 与 ImageNet IN2 (160×160) 双模型热切换及 ESP32 板载摄像头实时识别。')
+
+        self.poll_timer = QTimer(self)
+        self.poll_timer.setInterval(16)
+        self.poll_timer.timeout.connect(self._consume_rx)
+        self.poll_timer.start()
+
+        self._log('Console ready. Connect ESP32-S3 and hot-swap MCUNet-in2 / DCR2 anytime without pausing.')
 
     @property
     def profile(self):
         return MODEL_PROFILES[self.active_model]
 
-    def _ui(self):
+    def _build_ui(self):
         root = QWidget()
-        root.setObjectName('workspace')
         self.setCentralWidget(root)
-        body = QVBoxLayout(root)
-        body.setContentsMargins(16, 14, 16, 12)
-        body.setSpacing(10)
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(18, 14, 18, 12)
+        outer.setSpacing(14)
 
-        # Top connection + model selector bar
-        connection, cl = card()
-        cl.setContentsMargins(14, 10, 14, 10)
-        row = QHBoxLayout()
-        row.setSpacing(8)
-        row.addWidget(text('串口'))
-        self.pcb = QComboBox()
-        self.pcb.setMinimumWidth(210)
-        self.pcb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.pcb.setMinimumContentsLength(14)
-        self.pcb.currentIndexChanged.connect(
-            lambda: self.pcb.setToolTip(self.pcb.currentData() or '未发现串口')
+        # ---- Top Header Bar ----
+        header = QFrame()
+        header.setObjectName('panel')
+        hl = QHBoxLayout(header)
+        hl.setContentsMargins(16, 10, 16, 10)
+        hl.setSpacing(10)
+
+        brand = QLabel('MCUNet Studio')
+        brand.setObjectName('brandTitle')
+        hl.addWidget(brand)
+
+        self.conn_dot = QLabel('● OFFLINE')
+        self.conn_dot.setStyleSheet(
+            'background: #1e293b; color: #94a3b8; border-radius: 9px; '
+            'padding: 3px 9px; font-size: 10.5px; font-weight: 700; letter-spacing: 0.6px;'
         )
-        row.addWidget(self.pcb, 1)
+        hl.addWidget(self.conn_dot)
 
-        row.addWidget(text('波特率'))
-        self.bcb = QComboBox()
-        self.bcb.addItems(['460800', '921600', '115200'])
-        self.bcb.setFixedWidth(96)
-        self.bcb.currentTextChanged.connect(lambda value: setattr(self, 'baud', int(value)))
-        row.addWidget(self.bcb)
+        hl.addSpacing(8)
+        self.pcb = QComboBox()
+        self.pcb.setMinimumWidth(220)
+        hl.addWidget(self.pcb)
 
-        row.addWidget(text('模型'))
-        self.mcb = QComboBox()
-        self.mcb.addItem(MODEL_PROFILES['in2']['name'], 'in2')
-        self.mcb.addItem(MODEL_PROFILES['vww']['name'], 'vww')
-        self.mcb.setMinimumWidth(215)
-        self.mcb.currentIndexChanged.connect(self._on_model_combo_changed)
-        row.addWidget(self.mcb)
+        self.ref_btn = QPushButton('Refresh')
+        self.ref_btn.setObjectName('ghost')
+        self.ref_btn.clicked.connect(self.refresh_ports)
+        hl.addWidget(self.ref_btn)
 
-        self.rbtn = button('刷新', self.refresh_ports)
-        self.cbtn = button('连接设备', self._toggle, 'primary')
-        self.infobtn = button('设备信息', self._request_hardware_info)
-        for w in (self.rbtn, self.cbtn, self.infobtn):
-            row.addWidget(w)
+        self.conn_btn = QPushButton('Connect')
+        self.conn_btn.setObjectName('primary')
+        self.conn_btn.clicked.connect(self._toggle_connect)
+        hl.addWidget(self.conn_btn)
 
-        self.status_pill = text('未连接', 'muted')
-        self.status_pill.setMinimumWidth(64)
-        self.status_pill.setAlignment(Qt.AlignCenter)
-        row.addWidget(self.status_pill)
-        cl.addLayout(row)
-        body.addWidget(connection)
+        hl.addStretch(1)
 
-        # Upper workbench
+        # Modern Pill Segmented Control (Always interactive!)
+        seg_shell = QFrame()
+        seg_shell.setObjectName('segShell')
+        sl = QHBoxLayout(seg_shell)
+        sl.setContentsMargins(4, 4, 4, 4)
+        sl.setSpacing(4)
+
+        self.btn_in2 = QPushButton('MCUNet-in2 (Baseline)')
+        self.btn_in2.setObjectName('segBtn')
+        self.btn_in2.setCursor(Qt.PointingHandCursor)
+        self.btn_in2.clicked.connect(lambda: self._switch_model('in2'))
+
+        self.btn_dcr2 = QPushButton('DCR2 (Dynamic)')
+        self.btn_dcr2.setObjectName('segBtn')
+        self.btn_dcr2.setCursor(Qt.PointingHandCursor)
+        self.btn_dcr2.clicked.connect(lambda: self._switch_model('dcr2'))
+
+        sl.addWidget(self.btn_in2)
+        sl.addWidget(self.btn_dcr2)
+        hl.addWidget(seg_shell)
+        outer.addWidget(header)
+
+        # ---- Main Workspace: Cinema Preview (Left) + Telemetry Dashboard (Right) ----
         upper = QWidget()
-        upper_layout = QVBoxLayout(upper)
-        upper_layout.setContentsMargins(0, 0, 0, 0)
-        upper_layout.setSpacing(10)
-        upper.setMinimumHeight(330)
+        ul = QHBoxLayout(upper)
+        ul.setContentsMargins(0, 0, 0, 0)
+        ul.setSpacing(14)
 
-        middle = QHBoxLayout()
-        middle.setSpacing(12)
+        # Left Panel
+        left = QFrame()
+        left.setObjectName('panel')
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(14, 14, 14, 14)
+        ll.setSpacing(12)
 
-        # Left: preview card
-        input_card, il = card()
-        il.setContentsMargins(16, 14, 16, 14)
-        title_row = QHBoxLayout()
-        title_row.addWidget(text('画面与图片预览', 'sectionTitle'))
-        title_row.addStretch()
-        self.input_spec_lbl = text('输入 160 × 160 · RGB', 'modelBadge')
-        title_row.addWidget(self.input_spec_lbl)
-        il.addLayout(title_row)
+        self.preview = CinemaPreview(self._pick_and_send)
+        ll.addWidget(self.preview, 1)
 
-        self.prev = Preview()
-        self.prev.browse.connect(self._sel_img)
-        self.prev.dropped.connect(self._select_image)
-        il.addWidget(self.prev, 1)
+        ctrl = QHBoxLayout()
+        ctrl.setSpacing(10)
 
-        info = QHBoxLayout()
-        self.ilbl = text('未选择图片（或点击下方 ESP32 拍照）', 'muted')
-        self.ilbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        info.addWidget(self.ilbl, 1)
-        self.image_info = text('', 'muted')
-        info.addWidget(self.image_info)
-        il.addLayout(info)
+        self.btn_live = QPushButton('Start Live Camera')
+        self.btn_live.setObjectName('tealBtn')
+        self.btn_live.setCursor(Qt.PointingHandCursor)
+        self.btn_live.clicked.connect(self._toggle_live_camera)
 
-        actions = QHBoxLayout()
-        self.selbtn = button('选择图片…', self._sel_img)
-        self.sendbtn = button('发送图片推理', self._send_one, 'primary')
-        self.espcam_once_btn = button('ESP32 拍照识别', self._esp_cam_once, 'accent')
-        actions.addWidget(self.selbtn)
-        actions.addWidget(self.sendbtn, 1)
-        actions.addWidget(self.espcam_once_btn, 1)
-        il.addLayout(actions)
-        middle.addWidget(input_card, 3)
+        self.btn_snap = QPushButton('Snapshot')
+        self.btn_snap.setCursor(Qt.PointingHandCursor)
+        self.btn_snap.clicked.connect(self._capture_once)
 
-        # Right: dual-mode result card (QStackedWidget)
-        result_card, rl = card()
-        rl.setContentsMargins(18, 14, 18, 14)
-        rl.setSpacing(8)
-        rheader = QHBoxLayout()
-        rheader.addWidget(text('推理结果', 'sectionTitle'))
-        rheader.addStretch()
-        self.result_model_badge = text('ImageNet IN2', 'modelBadge')
-        rheader.addWidget(self.result_model_badge)
-        rl.addLayout(rheader)
+        self.btn_pick = QPushButton('Select Image')
+        self.btn_pick.setObjectName('primary')
+        self.btn_pick.setCursor(Qt.PointingHandCursor)
+        self.btn_pick.clicked.connect(self._open_image_dialog)
 
-        self.result_stack = QStackedWidget()
+        self.btn_rerun = QPushButton('Re-run')
+        self.btn_rerun.setCursor(Qt.PointingHandCursor)
+        self.btn_rerun.clicked.connect(self._resend_current_image)
 
-        # Page 0: VWW binary result panel
-        vww_page = QWidget()
-        vl = QVBoxLayout(vww_page)
-        vl.setContentsMargins(0, 4, 0, 0)
-        vl.setSpacing(10)
-        vl.addStretch(1)
-        self.rlbl = text('等待推理')
-        self.rlbl.setAlignment(Qt.AlignCenter)
-        self.rlbl.setStyleSheet('font-size: 22px; font-weight: 600; color: #25394b;')
-        self.rlbl.setMinimumHeight(34)
-        vl.addWidget(self.rlbl)
-        self.result_hint = text('连接设备后，可拍照或发送图片推理', 'muted')
-        self.result_hint.setAlignment(Qt.AlignCenter)
-        vl.addWidget(self.result_hint)
-        vl.addStretch(1)
-        self.score_labels, self.score_bars = [], []
-        for idx, label in enumerate(['有人 (Person)', '无人 (No Person)']):
-            score_row = QHBoxLayout()
-            score_row.addWidget(text(label))
-            score_row.addStretch()
-            value = text('—')
-            self.score_labels.append(value)
-            score_row.addWidget(value)
-            vl.addLayout(score_row)
+        ctrl.addWidget(self.btn_live, 2)
+        ctrl.addWidget(self.btn_snap, 1)
+        ctrl.addWidget(self.btn_pick, 2)
+        ctrl.addWidget(self.btn_rerun, 1)
+        ll.addLayout(ctrl)
+        ul.addWidget(left, 12)
+
+        # Right Telemetry Panel
+        right = QFrame()
+        right.setObjectName('panel')
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(18, 16, 18, 16)
+        rl.setSpacing(14)
+
+        rh = QHBoxLayout()
+        sec = QLabel('IMAGENET-1K PREDICTION')
+        sec.setObjectName('sectionTitle')
+        rh.addWidget(sec)
+        rh.addStretch(1)
+        self.model_pill = QLabel('MCUNet-in2')
+        rh.addWidget(self.model_pill)
+        rl.addLayout(rh)
+
+        self.top1_lbl = QLabel('Ready for Inference')
+        self.top1_lbl.setWordWrap(True)
+        self.top1_lbl.setStyleSheet('font-size: 28px; font-weight: 700; color: #f8fafc; padding: 2px 0;')
+        rl.addWidget(self.top1_lbl)
+
+        self.top1_sub = QLabel('Select a sample image or start the ESP32-S3 camera.')
+        self.top1_sub.setObjectName('muted')
+        rl.addWidget(self.top1_sub)
+
+        # 2 Side-by-Side KPI Cards
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(10)
+
+        lat_card = QFrame()
+        lat_card.setObjectName('kpiCard')
+        lcl = QVBoxLayout(lat_card)
+        lcl.setContentsMargins(12, 10, 12, 10)
+        lcl.setSpacing(3)
+        lk = QLabel('ON-BOARD LATENCY')
+        lk.setObjectName('kpiLabel')
+        self.kpi_latency = QLabel('— ms')
+        self.kpi_latency.setObjectName('kpiVal')
+        lcl.addWidget(lk)
+        lcl.addWidget(self.kpi_latency)
+
+        mem_card = QFrame()
+        mem_card.setObjectName('kpiCard')
+        mcl = QVBoxLayout(mem_card)
+        mcl.setContentsMargins(12, 10, 12, 10)
+        mcl.setSpacing(3)
+        mk = QLabel('PEAK ARENA SRAM')
+        mk.setObjectName('kpiLabel')
+        self.kpi_arena = QLabel('529 KB')
+        self.kpi_arena.setObjectName('kpiVal')
+        mcl.addWidget(mk)
+        mcl.addWidget(self.kpi_arena)
+
+        kpi_row.addWidget(lat_card)
+        kpi_row.addWidget(mem_card)
+        rl.addLayout(kpi_row)
+
+        top5_hdr = QLabel('TOP-5 LOGIT SCORES (INT8)')
+        top5_hdr.setObjectName('sectionTitle')
+        rl.addWidget(top5_hdr)
+
+        self.top5_names = []
+        self.top5_scores = []
+        self.top5_bars = []
+        for i in range(5):
+            block = QVBoxLayout()
+            block.setSpacing(4)
+            r = QHBoxLayout()
+            nl = QLabel(f'{i + 1}.  —')
+            nl.setStyleSheet('font-weight: 600; color: #f1f5f9;' if i == 0 else 'color: #94a3b8;')
+            sl = QLabel('—')
+            sl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            sl.setStyleSheet('font-family: "SF Mono", Menlo, monospace; font-weight: 600; color: #cbd5e1;')
+            r.addWidget(nl, 1)
+            r.addWidget(sl)
             bar = QProgressBar()
             bar.setRange(0, 255)
             bar.setValue(0)
             bar.setTextVisible(False)
-            if idx:
-                bar.setObjectName('noPerson')
-            self.score_bars.append(bar)
-            vl.addWidget(bar)
-        vl.addWidget(text('VWW 原始 INT8 分数，较高一类为检测结果。', 'muted'))
-        self.result_stack.addWidget(vww_page)
+            block.addLayout(r)
+            block.addWidget(bar)
+            rl.addLayout(block)
+            self.top5_names.append(nl)
+            self.top5_scores.append(sl)
+            self.top5_bars.append(bar)
 
-        # Page 1: ImageNet IN2 Top-5 result panel
-        in2_page = QWidget()
-        nl = QVBoxLayout(in2_page)
-        nl.setContentsMargins(0, 4, 0, 0)
-        nl.setSpacing(7)
-        self.in2_top1_lbl = text('等待 ImageNet 推理')
-        self.in2_top1_lbl.setAlignment(Qt.AlignCenter)
-        self.in2_top1_lbl.setWordWrap(True)
-        self.in2_top1_lbl.setStyleSheet('font-size: 19px; font-weight: 600; color: #1a6d5a;')
-        self.in2_top1_lbl.setMinimumHeight(36)
-        nl.addWidget(self.in2_top1_lbl)
-        self.in2_hint = text('160×160 · 1000 类 ImageNet INT8 识别', 'muted')
-        self.in2_hint.setAlignment(Qt.AlignCenter)
-        nl.addWidget(self.in2_hint)
-        nl.addSpacing(4)
-        self.in2_name_labels, self.in2_score_labels, self.in2_bars = [], [], []
-        for rank in range(5):
-            rrow = QHBoxLayout()
-            name_lbl = text(f'Top-{rank + 1}  —')
-            name_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-            score_lbl = text('—', 'muted')
-            rrow.addWidget(name_lbl, 1)
-            rrow.addWidget(score_lbl)
-            nl.addLayout(rrow)
-            bar = QProgressBar()
-            bar.setRange(0, 255)
-            bar.setValue(0)
-            bar.setTextVisible(False)
-            if rank > 0:
-                bar.setObjectName('subRank')
-            nl.addWidget(bar)
-            self.in2_name_labels.append(name_lbl)
-            self.in2_score_labels.append(score_lbl)
-            self.in2_bars.append(bar)
-        nl.addStretch(1)
-        self.result_stack.addWidget(in2_page)
+        rl.addStretch(1)
+        ul.addWidget(right, 10)
 
-        rl.addWidget(self.result_stack, 1)
-
-        # Shared metrics row
-        stat_row = QHBoxLayout()
-        self.metric_done = text('0')
-        self.metric_infer = text('—')
-        self.metric_err = text('0')
-        for lbl, val_widget in [('完成', self.metric_done), ('平均推理', self.metric_infer), ('异常', self.metric_err)]:
-            stat_row.addWidget(text(lbl, 'muted'))
-            stat_row.addWidget(val_widget)
-            stat_row.addSpacing(10)
-        stat_row.addStretch()
-        rl.addLayout(stat_row)
-        middle.addWidget(result_card, 2)
-        upper_layout.addLayout(middle, 4)
-
-        # Modes bar
-        modes = QHBoxLayout()
-        modes.setSpacing(8)
-        self.espcam_live_btn = button('ESP32 实时摄像头', self._start_esp_cam_live, 'accent')
-        self.fbtn = button('文件夹批量…', self._start_folder)
-        self.loopbtn = button('循环当前图片', self._start_loop)
-        self.cambtn = button('Mac 摄像头', self._start_cam)
-        self.camera_available = all(importlib.util.find_spec(m) for m in ('cv2', 'numpy'))
-        if not self.camera_available:
-            self.cambtn.hide()
-        self.selftestbtn = button('设备自检', self._start_self_test)
-        self.benchbtn = button('推理基准', self._start_benchmark)
-        self.stopbtn = button('停止', self._stop, 'danger')
-        for widget in (
-            self.espcam_live_btn, self.fbtn, self.loopbtn, self.cambtn,
-            self.selftestbtn, self.benchbtn, self.stopbtn,
-        ):
-            modes.addWidget(widget)
-        self.mode_label = text('单张模式', 'muted')
-        modes.addWidget(self.mode_label)
-        modes.addStretch()
-        upper_layout.addLayout(modes)
-
-        # Bottom history & logs card
-        bottom, bl = card()
-        bl.setContentsMargins(14, 10, 14, 10)
+        # ---- Bottom History & Console Panel ----
+        bottom = QFrame()
+        bottom.setObjectName('panel')
+        bl = QVBoxLayout(bottom)
+        bl.setContentsMargins(14, 10, 14, 12)
         bl.setSpacing(8)
-        controls = QHBoxLayout()
-        controls.addWidget(text('运行记录', 'sectionTitle'))
-        controls.addStretch()
-        self.debug_check = QCheckBox('串口原始数据')
-        controls.addWidget(self.debug_check)
-        self.recbtn = button('实时记录…', self._toggle_record)
-        self.exportbtn = button('导出 CSV…', self._export)
-        self.lbtn = button('清空当前页', self._clear_view)
-        for widget in (self.recbtn, self.exportbtn, self.lbtn):
-            controls.addWidget(widget)
-        bl.addLayout(controls)
 
+        bh = QHBoxLayout()
         self.tabs = QTabWidget()
         self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(['时间', '模型', '来源', '识别结果', '分数', '板端 / 总耗时'])
-        self.table.verticalHeader().hide()
-        self.table.setShowGrid(False)
+        self.table.setHorizontalHeaderLabels(['TIME', 'MODEL', 'SOURCE', 'TOP-1 PREDICTION', 'SCORE', 'LATENCY'])
+        self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
-        self.table.setMinimumHeight(70)
-        self.tabs.addTab(self.table, '结果历史  0')
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(3, QHeaderView.Stretch)
+        hh.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(5, QHeaderView.ResizeToContents)
+        self.tabs.addTab(self.table, 'History (0)')
 
-        self.log = QTextEdit()
-        self.log.setReadOnly(True)
-        self.log.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.log.setMinimumHeight(140)
-        self.log.document().setMaximumBlockCount(600)
-        self.tabs.addTab(self.log, '运行日志')
+        self.log_box = QTextEdit()
+        self.log_box.setReadOnly(True)
+        self.log_box.document().setMaximumBlockCount(400)
+        self.tabs.addTab(self.log_box, 'Console')
+
+        self.btn_export = QPushButton('Export CSV')
+        self.btn_export.setObjectName('ghost')
+        self.btn_export.clicked.connect(self._export_csv)
+        self.btn_clear = QPushButton('Clear')
+        self.btn_clear.setObjectName('ghost')
+        self.btn_clear.clicked.connect(self._clear_history)
+
+        bh.addWidget(QLabel('BENCHMARK LOG'))
+        bh.itemAt(0).widget().setObjectName('sectionTitle')
+        bh.addStretch(1)
+        bh.addWidget(self.btn_export)
+        bh.addWidget(self.btn_clear)
+        bl.addLayout(bh)
         bl.addWidget(self.tabs, 1)
-        self.recpath_lbl = text('可导出本次会话的推理结果（支持 VWW 与 ImageNet IN2）。', 'muted')
-        bl.addWidget(self.recpath_lbl)
-        bottom.setMinimumHeight(200)
 
         splitter = QSplitter(Qt.Vertical)
         splitter.setChildrenCollapsible(False)
         splitter.setHandleWidth(8)
         splitter.addWidget(upper)
         splitter.addWidget(bottom)
-        splitter.setStretchFactor(0, 1)
-        splitter.setStretchFactor(1, 1)
-        splitter.setSizes([500, 240])
-        body.addWidget(splitter, 1)
+        splitter.setSizes([500, 195])
+        outer.addWidget(splitter, 1)
 
-        self.footer = text('就绪 · 连接设备后开始', 'muted')
-        self.footer.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        body.addWidget(self.footer)
+    def _log(self, msg, warn=False):
+        ts = datetime.datetime.now().strftime('%H:%M:%S')
+        tag = 'WARN' if warn else 'INFO'
+        self.log_box.moveCursor(QTextCursor.End)
+        self.log_box.insertPlainText(f'[{ts}] {tag}  {msg}\n')
+        self.log_box.moveCursor(QTextCursor.End)
 
-    def _on_model_combo_changed(self):
-        model_id = self.mcb.currentData()
-        if not model_id or model_id == self.active_model:
-            return
-        if self._mode or self.pending:
-            self._stop()
-        self._apply_model_ui(model_id, send_to_board=self.conn)
-
-    def _apply_model_ui(self, model_id, send_to_board=False):
+    def _apply_model_style(self, model_id):
         self.active_model = model_id
         p = self.profile
-        idx = self.mcb.findData(model_id)
-        if idx >= 0 and self.mcb.currentIndex() != idx:
-            self.mcb.blockSignals(True)
-            self.mcb.setCurrentIndex(idx)
-            self.mcb.blockSignals(False)
+        is_in2 = (model_id == 'in2')
 
-        self.input_spec_lbl.setText(f'输入 {p["w"]} × {p["h"]} · RGB INT8')
-        self.result_model_badge.setText('VWW 有人检测' if model_id == 'vww' else 'ImageNet IN2')
-        self.result_stack.setCurrentIndex(0 if model_id == 'vww' else 1)
-        if self.image_path:
-            self._show_image(self.image_path)
+        sel_in2 = 'background-color: #0284c7; color: #ffffff; border-radius: 15px; padding: 6px 16px; font-weight: 700;'
+        sel_dcr2 = 'background-color: #0d9488; color: #ffffff; border-radius: 15px; padding: 6px 16px; font-weight: 700;'
+        idle = 'background-color: transparent; color: #94a3b8; border-radius: 15px; padding: 6px 16px; font-weight: 600;'
+        self.btn_in2.setStyleSheet(sel_in2 if is_in2 else idle)
+        self.btn_dcr2.setStyleSheet(sel_dcr2 if not is_in2 else idle)
 
-        if send_to_board and self.conn and self.sp:
-            try:
-                self.switch_pending = {'model': model_id, 'started': time.monotonic()}
-                self.sp.write(p['switch_cmd'])
-                self.sp.flush()
-                self._log(f'已向 ESP32 发送热切换指令 → {p["name"]}')
-            except (SerialException, OSError) as exc:
-                self.switch_pending = None
-                self._log(f'发送模型切换指令失败：{exc}', True)
-        else:
-            self._log(f'界面已切换至：{p["name"]}')
-        self._sync_controls()
-
-    def refresh_ports(self):
-        selected = self.pcb.currentData()
-        self.pcb.clear()
-        self.port_meta = {}
-        ports = sorted(
-            list_ports.comports(),
-            key=lambda port: ('usb' not in port.device.lower(), port.device),
+        self.model_pill.setText(f'{p["name"]}  ·  {p["subtitle"]}')
+        self.model_pill.setStyleSheet(
+            f'background-color: {p["pill_bg"]}; color: {p["accent"]}; '
+            f'border-radius: 10px; padding: 4px 10px; font-size: 11.5px; font-weight: 700;'
         )
-        for port in ports:
-            self.port_meta[port.device] = port
-            name = f'{port.description} · {port.device.rsplit("/", 1)[-1]}'
-            self.pcb.addItem(name, port.device)
-        index = self.pcb.findData(selected)
-        if index >= 0:
-            self.pcb.setCurrentIndex(index)
-        if not ports:
-            self.pcb.addItem('未发现串口设备', None)
+        self.kpi_arena.setText(p['arena_kb'])
+        self.kpi_latency.setStyleSheet(f'color: {p["accent"]}; font-size: 20px; font-weight: 700;')
+
+        for idx, bar in enumerate(self.top5_bars):
+            bar_color = p['accent'] if idx == 0 else '#334155'
+            bar.setStyleSheet(
+                f'QProgressBar {{ border: none; border-radius: 3px; background-color: #1e293b; height: 6px; }}'
+                f'QProgressBar::chunk {{ border-radius: 3px; background-color: {bar_color}; }}'
+            )
 
     def _sync_controls(self):
-        running = self._mode is not None
-        busy = self.pending is not None or self.info_pending is not None or self.switch_pending is not None
-        self.cbtn.setText('断开连接' if self.conn else '连接设备')
-        self.pcb.setEnabled(not self.conn)
-        self.bcb.setEnabled(not self.conn)
-        self.rbtn.setEnabled(not self.conn)
-        self.mcb.setEnabled(not running and not busy)
-        self.sendbtn.setEnabled(self.conn and self.image_path is not None and not running and not busy)
-        self.espcam_once_btn.setEnabled(self.conn and not running and not busy)
-        self.espcam_live_btn.setEnabled(self.conn and not running and not busy)
-        self.selbtn.setEnabled(not running and not busy)
-        self.prev.setEnabled(not running and not busy)
-        self.fbtn.setEnabled(self.conn and not running and not busy)
-        self.loopbtn.setEnabled(self.conn and self.image_path is not None and not running and not busy)
-        self.cambtn.setEnabled(self.conn and self.camera_available and not running and not busy)
-        self.infobtn.setEnabled(self.conn and not running and not busy)
-        self.selftestbtn.setEnabled(self.conn and not running and not busy)
-        self.benchbtn.setEnabled(self.conn and not running and not busy)
-        self.stopbtn.setEnabled(running)
-        self.exportbtn.setEnabled(bool(self.history))
-        if self._mode == 'folder':
-            self.mode_label.setText(f'批量 {self.folder_idx} / {len(self.folder_imgs)}')
+        if self.conn:
+            self.conn_btn.setText('Disconnect')
+            self.conn_btn.setObjectName('ghost')
+            self.conn_dot.setText('● CONNECTED')
+            self.conn_dot.setStyleSheet(
+                'background: rgba(45, 212, 191, 0.16); color: #2dd4bf; border-radius: 9px; '
+                'padding: 3px 9px; font-size: 10.5px; font-weight: 700; letter-spacing: 0.6px;'
+            )
         else:
-            self.mode_label.setText(MODES.get(self._mode, '单张模式') + (' · 运行中' if running else ''))
-        self.status_pill.setText('● 已连接' if self.conn else '未连接')
-        self.status_pill.setStyleSheet('color: #247e6b; font-weight: 600;' if self.conn else '')
+            self.conn_btn.setText('Connect')
+            self.conn_btn.setObjectName('primary')
+            self.conn_dot.setText('● OFFLINE')
+            self.conn_dot.setStyleSheet(
+                'background: #1e293b; color: #94a3b8; border-radius: 9px; '
+                'padding: 3px 9px; font-size: 10.5px; font-weight: 700; letter-spacing: 0.6px;'
+            )
+        self.conn_btn.style().unpolish(self.conn_btn)
+        self.conn_btn.style().polish(self.conn_btn)
 
-    def _toggle(self):
+        self.pcb.setEnabled(not self.conn)
+        self.ref_btn.setEnabled(not self.conn)
+
+        # Hot-swap segmented buttons are NEVER disabled
+        self.btn_in2.setEnabled(True)
+        self.btn_dcr2.setEnabled(True)
+
+        self.btn_live.setEnabled(self.conn)
+        self.btn_snap.setEnabled(self.conn)
+        self.btn_pick.setEnabled(self.conn)
+        self.btn_rerun.setEnabled(self.conn and bool(self.image_path) and not self.live_stream)
+        self.btn_export.setEnabled(bool(self.history))
+
+        if self.live_stream:
+            self.btn_live.setText('Stop Camera')
+            self.btn_live.setObjectName('danger')
+        else:
+            self.btn_live.setText('Start Live Camera')
+            self.btn_live.setObjectName('tealBtn')
+        self.btn_live.style().unpolish(self.btn_live)
+        self.btn_live.style().polish(self.btn_live)
+
+    def refresh_ports(self):
+        self.pcb.clear()
+        ports = sorted(
+            list_ports.comports(),
+            key=lambda x: (
+                0 if 'usbmodem' in x.device.lower() else (1 if 'usbserial' in x.device.lower() else 2),
+                x.device,
+            ),
+        )
+        for p in ports:
+            tag = ' [OTG High-Speed]' if 'usbmodem' in p.device.lower() else ''
+            self.pcb.addItem(f'{p.device}{tag}', p.device)
+        if not ports:
+            self.pcb.addItem('No serial port detected', '')
+
+    def _toggle_connect(self):
         if self.conn:
             self._disconnect()
             return
         port = self.pcb.currentData()
         if not port:
-            QMessageBox.information(self, '连接设备', '请先插入 ESP32 开发板，再刷新串口列表。')
+            QMessageBox.information(self, 'No Device', 'Connect your ESP32-S3 via USB and click Refresh.')
             return
         try:
-            if sys.platform == 'darwin' and self.baud == 921600 and 'usbserial' in port.lower():
-                self.baud = 460800
-                self.bcb.setCurrentText('460800')
-                self._log('检测到 macOS CH340，自动切换到 460800 baud')
             self.sp = serial.Serial()
             self.sp.port = port
             self.sp.baudrate = self.baud
-            self.sp.timeout = 0
+            self.sp.timeout = 0.05
             self.sp.write_timeout = 3
             self.sp.dtr = False
             self.sp.rts = False
             self.sp.open()
             self.sp.reset_input_buffer()
-            self.rbuf.clear()
-            self.cam_jpg_expected = 0
+            with self._rx_lock:
+                self.rbuf.clear()
+                self.cam_jpg_expected = 0
+                self._latest_jpg = None
+                self._rx_lines.clear()
+                self._rx_error = None
             self.conn = True
-            self.footer.setText(f'已连接 {port}  ·  {self.baud:,} baud  ·  当前模型 {self.profile["short"]}')
-            self._log(f'设备连接成功：{port} @ {self.baud}')
+            self.live_stream = False
+            self.pending = None
+            self._rx_stop.clear()
+            self._rx_thread = threading.Thread(target=self._serial_reader_loop, daemon=True)
+            self._rx_thread.start()
+            self._log(f'Connected to {port} @ {self.baud} baud')
             self._sync_controls()
-            QTimer.singleShot(250, self._request_hardware_info)
+            QTimer.singleShot(200, lambda: self._send_raw(CMD_INFO))
         except (SerialException, OSError) as exc:
-            self._log(f'连接失败：{exc}', True)
-            QMessageBox.warning(self, '连接失败', str(exc))
+            QMessageBox.warning(self, 'Connection Failed', str(exc))
 
     def _disconnect(self):
-        self._stop()
-        self.info_pending = None
-        self.switch_pending = None
-        self.cam_jpg_expected = 0
-        if self.pending:
-            self._fail_pending('连接已断开，本次推理未完成')
+        if self.live_stream:
+            self._send_raw(CMD_ESP_STREAM_OFF)
+        self.live_stream = False
+        self.pending = None
+        self._rx_stop.set()
         if self.sp:
-            self.sp.close()
+            try:
+                self.sp.close()
+            except Exception:
+                pass
+        if self._rx_thread and self._rx_thread.is_alive():
+            self._rx_thread.join(timeout=0.3)
+        self._rx_thread = None
         self.sp = None
         self.conn = False
-        self.rbuf.clear()
-        self.device_profile = {}
-        self.device_caps = {}
-        self.footer.setText('设备已断开')
-        self._log('设备已断开')
+        with self._rx_lock:
+            self.rbuf.clear()
+            self.cam_jpg_expected = 0
+            self._latest_jpg = None
+            self._rx_lines.clear()
+        self.preview.set_badge('OFFLINE', live=False)
+        self._log('Disconnected')
         self._sync_controls()
 
-    def _sel_img(self):
+    def _send_raw(self, data):
+        if not self.conn or not self.sp:
+            return False
+        try:
+            self.sp.write(data)
+            self.sp.flush()
+            return True
+        except (SerialException, OSError) as exc:
+            self._log(f'Serial write error: {exc}', warn=True)
+            return False
+
+    def _switch_model(self, model_id):
+        if model_id == self.active_model:
+            self._apply_model_style(model_id)
+            return
+        self._apply_model_style(model_id)
+        p = self.profile
+        if self.conn:
+            self._send_raw(p['switch_cmd'])
+            self._log(f'Hot-swapped model -> {p["name"]}' + (' (live stream uninterrupted)' if self.live_stream else ''))
+            if not self.live_stream and self.image_path:
+                QTimer.singleShot(260, self._resend_current_image)
+
+    def _open_image_dialog(self):
+        start_dir = str(DEFAULT_DEMO_DIR if DEFAULT_DEMO_DIR.is_dir() else Path.home())
         path, _ = QFileDialog.getOpenFileName(
-            self, '选择图片', str(Path.home()), '图片 (*.png *.jpg *.jpeg *.bmp *.gif)'
+            self, 'Select ImageNet Sample', start_dir, 'Images (*.png *.jpg *.jpeg *.bmp *.webp)'
         )
         if path:
-            self._select_image(path)
+            self._pick_and_send(path)
 
-    def _select_image(self, path):
-        if self._mode or self.pending:
-            return
-        self._show_image(path)
+    def _pick_and_send(self, path):
+        if self.live_stream:
+            self._toggle_live_camera()
+        self.image_path = path
+        self.preview.set_pixmap_clean(QPixmap(path))
+        self.preview.set_badge(f'IMAGE  ·  {Path(path).name}', live=False)
         self._sync_controls()
+        if self.conn:
+            self._send_image_file(path)
 
-    def _show_image(self, path):
+    def _resend_current_image(self):
+        if self.conn and self.image_path and not self.live_stream:
+            self._send_image_file(self.image_path)
+
+    def _send_image_file(self, path):
         try:
-            with Image.open(path) as image:
-                image = ImageOps.exif_transpose(image).convert('RGB')
-                width, height = image.size
-                image.thumbnail((1200, 1200), Image.Resampling.LANCZOS)
-                self.prev.show_image(image)
-            self.image_path = str(path)
-            p = self.profile
-            self.ilbl.setText(Path(path).name)
-            self.ilbl.setToolTip(str(path))
-            self.image_info.setText(f'{width} × {height} → {p["w"]} × {p["h"]}')
-            self.footer.setText(f'已选择 {Path(path).name}  ·  {p["short"]} ({p["w"]}×{p["h"]})')
-            return True
+            raw = preprocess(path, 160, 160)
         except Exception as exc:
-            self._log(f'无法读取图片：{exc}', True)
-            return False
-
-    def _load(self, path):
-        try:
-            p = self.profile
-            return preprocess(path, p['w'], p['h'])
-        except Exception as exc:
-            self._error(f'图片处理失败：{exc}')
-            return None
-
-    def _send_one(self):
-        if self.image_path and self.conn and not self.pending:
-            data = self._load(self.image_path)
-            if data is not None:
-                self._write(data, Path(self.image_path).name, 'single')
-
-    def _esp_cam_once(self):
-        if not self.conn or self.pending or self._mode:
+            self._log(f'Image load error: {exc}', warn=True)
             return
-        self._esp_cam_frame += 1
-        self._send_esp_cam_cmd(f'ESP32抓拍 #{self._esp_cam_frame:03d}', 'esp_cam_once')
-
-    def _start_esp_cam_live(self):
-        if not self.conn or self.pending or self._mode:
-            return
-        self._esp_cam_frame = 0
-        self._mode = 'esp_cam_live'
+        self.pending = {'name': Path(path).name, 'model': self.active_model}
+        self.top1_lbl.setText('Running Inference…')
+        self.top1_sub.setText(f'Sending 160×160 INT8 tensor to {self.profile["name"]}')
         self.rbuf.clear()
         self.cam_jpg_expected = 0
-        try:
-            self.sp.reset_input_buffer()
-            self.sp.write(CMD_ESP_STREAM_ON)
-            self.sp.flush()
-            self._log(f'已启动 ESP32 双核异步实时流 [{self.profile["short"]}]（画面与AI并行）')
-        except (SerialException, OSError) as exc:
-            self._mode = None
-            self._error(f'启动实时流失败：{exc}')
-        self._sync_controls()
+        self._send_raw(packet(raw))
 
-    def _send_esp_cam_cmd(self, name, mode):
-        if not self.conn or self.pending:
-            return False
-        self.rbuf.clear()
-        self.cam_jpg_expected = 0
-        try:
-            self.sp.reset_input_buffer()
-            self.pending = {
-                'name': name,
-                'mode': mode,
-                'model': self.active_model,
-                'started': time.monotonic(),
-            }
-            self.sp.write(CMD_ESP_CAM_CAPTURE)
-            self.sp.flush()
-            self._set_waiting_ui('ESP32 摄像头采集中…', '等待板载摄像头抓拍并推理')
-            self._log(f'触发 ESP32 摄像头：{name} [{self.profile["short"]}]')
-            self._sync_controls()
-            return True
-        except (SerialException, OSError) as exc:
-            self._fail_pending(f'触发板载摄像头失败：{exc}')
-            self._stop()
-            return False
-
-    def _request_hardware_info(self):
-        if not self.conn or self.pending or self.info_pending:
-            return
-        try:
-            self.info_pending = time.monotonic()
-            self.sp.write(CMD_INFO)
-            self.sp.flush()
-            self._log('正在读取设备信息…')
-            self._sync_controls()
-        except (SerialException, OSError) as exc:
-            self.info_pending = None
-            self._log(f'读取设备信息失败：{exc}', True)
-
-    def _start_benchmark(self):
+    def _toggle_live_camera(self):
         if not self.conn:
             return
-        p = self.profile
-        if self.image_path:
-            self.loop_data = self._load(self.image_path)
-            if self.loop_data is None:
-                return
-            self.bench_source = Path(self.image_path).name
+        if self.live_stream:
+            self.live_stream = False
+            self._send_raw(CMD_ESP_STREAM_OFF)
+            self.preview.set_badge('PAUSED', live=False)
+            self._log('Live camera stopped')
         else:
-            self.loop_data = bytes(p['size'])
-            self.bench_source = '内置灰度测试图'
-            self._log(f'未选择图片，推理基准使用 {p["w"]}×{p["h"]} 内置灰度测试图')
-        self.bench_count = 0
-        self.bench_times = []
-        self._start_mode('benchmark')
+            self.live_stream = True
+            self.live_frame_count = 0
+            self.fps_frames = 0
+            self.fps_t0 = time.monotonic()
+            self.rbuf.clear()
+            self.cam_jpg_expected = 0
+            self._send_raw(CMD_ESP_STREAM_ON)
+            self.preview.set_badge('● LIVE  ·  640×480', live=True)
+            self._log('Live camera started (640×480 hardware JPEG). Switch models anytime without stopping.')
+        self._sync_controls()
 
-    def _start_self_test(self):
-        if not self.conn or self.pending or self._mode:
+    def _capture_once(self):
+        if not self.conn:
             return
-        p = self.profile
-        self._write(bytes(p['size']), f'内置灰度({p["w"]}×{p["h"]})', 'selftest')
+        if self.live_stream:
+            self._toggle_live_camera()
+        self.pending = {'name': 'ESP32 Snapshot', 'model': self.active_model}
+        self.top1_lbl.setText('Capturing…')
+        self.preview.set_badge('SNAPSHOT  ·  640×480', live=False)
+        self._send_raw(CMD_ESP_CAM_CAPTURE)
 
-    def _set_waiting_ui(self, title, hint):
-        if self.active_model == 'vww':
-            self.rlbl.setText(title)
-            self.result_hint.setText(hint)
-        else:
-            self.in2_top1_lbl.setText(title)
-            self.in2_hint.setText(hint)
-
-    def _write(self, data, name, mode):
-        if not self.conn or self.pending:
-            return False
-        self.rbuf.clear()
-        self.cam_jpg_expected = 0
-        try:
-            self.sp.reset_input_buffer()
-            self.pending = {
-                'name': name,
-                'mode': mode,
-                'model': self.active_model,
-                'started': time.monotonic(),
-            }
-            frame = packet(data)
-            if self.sp.write(frame) != len(frame):
-                raise SerialException('图片未完整发送')
-            self._set_waiting_ui('正在推理…', '等待 ESP32 返回结果')
-            self.footer.setText(f'已发送 {name}  ·  {len(data):,} 字节')
-            self._log(f'发送图片：{name} [{self.profile["short"]} · {MODES[mode]}]')
-            self._sync_controls()
-            return True
-        except (SerialException, OSError) as exc:
-            self._fail_pending(f'发送失败：{exc}')
-            self._stop()
-            return False
-
-    def _read(self):
-        if not self.conn or not self.sp:
-            return
-        try:
-            if self.sp.in_waiting:
-                chunk = self.sp.read(self.sp.in_waiting)
-                self.rbuf.extend(chunk)
-                if self.debug_check.isChecked():
-                    self._log(f'RX [{len(chunk)}] {chunk[:48].hex(" ")}')
-                self._process_rx_buffer()
-
-            now = time.monotonic()
-            if self.info_pending and now - self.info_pending > 2.5:
-                self.info_pending = None
-                self._log('当前固件未返回硬件信息（A5 5A 01）。', True)
-                self._sync_controls()
-            if self.switch_pending and now - self.switch_pending['started'] > 3.0:
-                target = self.switch_pending['model']
-                self.switch_pending = None
-                self._log(f'未收到板端切换确认（当前固件可能为单模型版，界面已切至 {MODEL_PROFILES[target]["short"]}）。', True)
-                self._sync_controls()
-            if self.pending and now - self.pending['started'] > 12.0:
-                msg = (
-                    '设备自检超时：未收到有效推理结果。'
-                    if self.pending['mode'] == 'selftest'
-                    else '等待结果超时。请检查波特率、当前模型选择和板端固件。'
-                )
-                self._fail_pending(msg)
-                self._stop()
-        except (SerialException, OSError) as exc:
-            self.info_pending = None
-            self.switch_pending = None
-            self._log(f'串口读取失败：{exc}', True)
-            self._disconnect()
-
-    def _process_rx_buffer(self):
-        line_prefixes = (
-            b'CAMJPG ', b'IN2 ', b'VWW ', b'INFO ', b'CAPS ', b'MODEL ',
-            b'SWITCH ', b'STREAM ', b'READY ', b'ACK ', b'NACK ', b'FAIL ',
-        )
-        while self.rbuf:
-            # 1. Binary JPEG payload from ESP32 camera
-            if self.cam_jpg_expected > 0:
-                if len(self.rbuf) < self.cam_jpg_expected:
-                    return
-                jpg_bytes = bytes(self.rbuf[:self.cam_jpg_expected])
-                del self.rbuf[:self.cam_jpg_expected]
-                self.cam_jpg_expected = 0
-                self._show_esp_cam_jpeg(jpg_bytes)
+    def _serial_reader_loop(self):
+        """Dedicated background thread: drains USB CDC at full speed so zero bytes are ever dropped."""
+        markers = (b'CAMJPG ', b'IN2 ', b'INFO ', b'CAPS ', b'MODEL ', b'SWITCH ', b'STREAM ', b'READY ', b'FAIL ', b'NACK ')
+        buf = bytearray()
+        expected = 0
+        while not self._rx_stop.is_set():
+            sp = self.sp
+            if sp is None:
+                break
+            try:
+                chunk = sp.read(max(4096, sp.in_waiting))
+            except (SerialException, OSError) as exc:
+                with self._rx_lock:
+                    self._rx_error = str(exc)
+                break
+            if not chunk:
                 continue
+            buf.extend(chunk)
+            while buf:
+                if expected > 0:
+                    if len(buf) < expected:
+                        break
+                    jpg = bytes(buf[:expected])
+                    del buf[:expected]
+                    expected = 0
+                    # Strict SOI/EOI validation: never display corrupted/truncated grey frames!
+                    if len(jpg) > 4 and jpg[0] == 0xFF and jpg[1] == 0xD8 and jpg[-2] == 0xFF and jpg[-1] == 0xD9:
+                        with self._rx_lock:
+                            self._latest_jpg = jpg
+                            if self.live_stream:
+                                self.fps_frames += 1
+                    continue
 
-            # 2. Check earliest ASCII protocol line FIRST (prevents JPEG/text collision)
-            line_pos = -1
-            for prefix in line_prefixes:
-                idx = self.rbuf.find(prefix)
-                if idx >= 0 and (line_pos < 0 or idx < line_pos):
-                    line_pos = idx
+                earliest = -1
+                for m in markers:
+                    idx = buf.find(m)
+                    if idx >= 0 and (earliest < 0 or idx < earliest):
+                        earliest = idx
+                if earliest > 0:
+                    del buf[:earliest]
+                elif earliest < 0:
+                    if len(buf) > 64:
+                        del buf[:-16]
+                    break
 
-            # 3. Check VWW 6-byte binary result frame ONLY for UART image send mode
-            vww_pos = -1
-            if (self.pending and self.pending.get('model') == 'vww'
-                    and self.pending.get('mode') not in ('esp_cam_once', 'esp_cam_live')):
-                magic_idx = self.rbuf.find(RESP_MAGIC)
-                if magic_idx >= 4:
-                    vww_pos = magic_idx - 4
-
-            if vww_pos >= 0 and (line_pos < 0 or vww_pos < line_pos):
-                frame = bytes(self.rbuf[vww_pos:vww_pos + 6])
-                del self.rbuf[:vww_pos + 6]
-                res = parse_vww_resp(frame)
-                if res and self.pending:
-                    self._on_vww_result(res)
-                continue
-
-            if line_pos >= 0:
-                nl = self.rbuf.find(b'\n', line_pos)
+                nl = buf.find(b'\n')
                 if nl < 0:
-                    if line_pos > 0:
-                        del self.rbuf[:line_pos]
-                    return
-                raw_line = bytes(self.rbuf[line_pos:nl]).decode('ascii', 'replace').strip()
-                del self.rbuf[:nl + 1]
-                self._handle_ascii_line(raw_line)
-                continue
+                    break
+                line = bytes(buf[:nl]).decode('utf-8', errors='ignore').strip()
+                del buf[:nl + 1]
+                if not line:
+                    continue
+                if line.startswith('CAMJPG '):
+                    try:
+                        n = int(line.split()[1])
+                        expected = n if 500 <= n <= 120000 else 0
+                    except (IndexError, ValueError):
+                        expected = 0
+                else:
+                    with self._rx_lock:
+                        self._rx_lines.append(line)
 
-            if len(self.rbuf) > 256:
-                del self.rbuf[:-32]
+    def _consume_rx(self):
+        if not self.conn:
+            return
+        with self._rx_lock:
+            err = self._rx_error
+            self._rx_error = None
+            lines = self._rx_lines[:]
+            self._rx_lines.clear()
+            jpg = self._latest_jpg
+            self._latest_jpg = None
+
+        if err:
+            self._log(f'Serial read error: {err}', warn=True)
+            self._disconnect()
             return
 
-    def _show_esp_cam_jpeg(self, jpg_bytes):
-        try:
-            with Image.open(io.BytesIO(jpg_bytes)) as img:
-                img = img.convert('RGB')
-                w, h = img.size
-                self.prev.show_image(img)
-            p = self.profile
-            name = self.pending['name'] if self.pending else 'ESP32 摄像头'
-            self.ilbl.setText(name)
-            self.image_info.setText(f'ESP32 实拍 {w}×{h} ({len(jpg_bytes):,} B) → {p["w"]}×{p["h"]}')
-        except Exception as exc:
-            self._log(f'ESP32 JPEG 画面解码失败：{exc}', True)
+        for line in lines:
+            self._handle_line(line)
 
-    def _handle_ascii_line(self, line):
+        if jpg is not None:
+            self._show_jpeg(jpg)
+
+    def _show_jpeg(self, jpg_bytes):
+        img = QImage.fromData(jpg_bytes, 'JPG')
+        if not img.isNull():
+            self.preview.set_pixmap_clean(QPixmap.fromImage(img))
+            if self.live_stream:
+                dt = time.monotonic() - self.fps_t0
+                if dt >= 1.0:
+                    fps = self.fps_frames / dt
+                    self.preview.set_badge(f'● LIVE  ·  {img.width()}×{img.height()}  ·  {fps:.1f} FPS', live=True)
+                    self.fps_frames = 0
+                    self.fps_t0 = time.monotonic()
+
+    def _handle_line(self, line):
         kind, _, payload = line.partition(' ')
         if kind == 'CAMJPG':
             try:
@@ -1024,416 +1057,105 @@ class MainWindow(QMainWindow):
         if kind == 'IN2':
             res = parse_in2_line(payload)
             if res:
-                if not self.pending and self._mode == 'esp_cam_live':
-                    self._esp_cam_frame += 1
-                    self.pending = {
-                        'name': f'ESP32实时 #{self._esp_cam_frame:04d}',
-                        'mode': 'esp_cam_live',
-                        'model': 'in2',
-                        'started': time.monotonic() - res['infer_ms'] / 1000.0,
-                    }
-                if self.pending:
-                    self._on_in2_result(res)
-            return
-
-        if kind == 'VWW':
-            vals = {}
-            for tok in payload.split():
-                k, sep, v = tok.partition('=')
-                if sep:
-                    vals[k] = v
-            if 'person' in vals and 'no_person' in vals:
-                ps = int(vals['person'])
-                ns = int(vals['no_person'])
-                infer_ms = int(vals.get('infer_ms', '0'))
-                res = {
-                    'kind': 'vww',
-                    'ps': ps,
-                    'ns': ns,
-                    'det': ps > ns,
-                    'raw0': max(0, min(255, ns + 128)),
-                    'raw1': max(0, min(255, ps + 128)),
-                    'infer_ms': infer_ms,
-                }
-                if not self.pending and self._mode == 'esp_cam_live':
-                    self._esp_cam_frame += 1
-                    self.pending = {
-                        'name': f'ESP32实时 #{self._esp_cam_frame:04d}',
-                        'mode': 'esp_cam_live',
-                        'model': 'vww',
-                        'started': time.monotonic() - infer_ms / 1000.0,
-                    }
-                if self.pending:
-                    self._on_vww_result(res)
-            return
-
-        if kind == 'STREAM':
-            self._log(f'板端视频流状态：{payload}')
+                self._on_result(res)
             return
 
         if kind == 'SWITCH':
-            self.switch_pending = None
-            if 'ok' in payload:
-                self._log(f'板端模型热切换成功：{payload}')
-                self.footer.setText(f'板端已切换至 {self.profile["name"]}')
-            else:
-                self._log(f'板端模型切换失败：{payload}', True)
-            self._sync_controls()
+            self._log(f'Board switched: {payload}')
+            for tok in payload.split():
+                k, sep, v = tok.partition('=')
+                if sep and k == 'arena_used_kb':
+                    self.kpi_arena.setText(f'{v} KB')
             return
 
-        if kind in ('INFO', 'CAPS', 'MODEL'):
-            values = {}
-            for token in payload.split():
-                k, sep, v = token.partition('=')
-                if sep:
-                    values[k] = v
-            if kind == 'INFO':
-                self.info_pending = None
-                self.device_profile.update(values)
-                self._log(f'硬件信息：{payload}')
-            elif kind == 'CAPS':
-                self.device_caps.update(values)
-                self._log(f'设备能力：{payload}')
-            else:
-                self.device_profile.update({f'model_{k}': v for k, v in values.items()})
-                self._log(f'当前模型：{payload}')
-                board_model = values.get('id') or values.get('active')
-                if board_model in MODEL_PROFILES and board_model != self.active_model:
-                    self._apply_model_ui(board_model, send_to_board=False)
-            self._sync_controls()
+        if kind == 'MODEL':
+            self._log(f'Board model: {payload}')
+            vals = dict(tok.split('=', 1) for tok in payload.split() if '=' in tok)
+            if vals.get('id') in MODEL_PROFILES:
+                self._apply_model_style(vals['id'])
+            if 'arena_used_kb' in vals:
+                self.kpi_arena.setText(f'{vals["arena_used_kb"]} KB')
             return
 
-        if kind == 'READY':
-            self._log(f'板端就绪：{payload}')
-            return
-        if kind == 'ACK':
-            self._log(f'ACK：{payload}')
-            return
-        if kind in ('NACK', 'FAIL'):
-            if self.pending:
-                self._fail_pending(f'板端返回错误：{line}')
-                if self._mode != 'esp_cam_live':
-                    self._stop()
-            else:
-                self._log(f'板端提示：{line}', True)
+        if kind in ('INFO', 'CAPS', 'READY', 'STREAM'):
+            self._log(f'{kind}: {payload}')
+        elif kind in ('FAIL', 'NACK'):
+            self._log(f'Board error: {line}', warn=True)
 
-    def _on_vww_result(self, result):
-        pending, self.pending = self.pending, None
-        elapsed = (time.monotonic() - pending['started']) * 1000
-        infer_ms = result['infer_ms']
-        if pending['mode'] == 'benchmark':
-            self.bench_count += 1
-            self.bench_times.append(infer_ms)
+    def _on_result(self, res):
+        model_id = res['model'] if res.get('model') in MODEL_PROFILES else self.active_model
+        p = MODEL_PROFILES[model_id]
+        infer_ms = res['infer_ms']
+        label_only = format_label(res['top1'])
+        top1_full = f'{label_only} (#{res["top1"]})'
 
-        detected = result['det']
-        label = '检测到人 (PERSON)' if detected else '未检测到人 (NO PERSON)'
-        self.stats['done'] += 1
-        self.stats['person' if detected else 'no_person'] += 1
-        self.stats['infer_sum'] += infer_ms
+        if self.pending:
+            src_name = self.pending['name']
+            self.pending = None
+        else:
+            self.live_frame_count += 1
+            src_name = f'Live #{self.live_frame_count:04d}'
 
-        self.rlbl.setText('检测到人' if detected else '未检测到人')
-        self.rlbl.setStyleSheet(
-            f'font-size: 22px; font-weight: 600; color: {"#15957d" if detected else "#6c849d"};'
-        )
-        self.result_hint.setText(f'板端推理 {infer_ms} ms · 总耗时 {elapsed:.0f} ms')
-        for val_lbl, bar, score, raw in zip(
-            self.score_labels, self.score_bars,
-            [result['ps'], result['ns']], [result['raw1'], result['raw0']],
-        ):
-            val_lbl.setText(f'{score:+d}')
-            bar.setValue(raw)
-
-        score_txt = f'{result["ps"]:+d} / {result["ns"]:+d}'
-        self._record_history('VWW', pending, label, score_txt, infer_ms, elapsed, highlight=detected)
-        self._after_inference_common(pending, label, infer_ms, elapsed)
-
-    def _on_in2_result(self, result):
-        pending, self.pending = self.pending, None
-        elapsed = (time.monotonic() - pending['started']) * 1000
-        infer_ms = result['infer_ms']
-        if pending['mode'] == 'benchmark':
-            self.bench_count += 1
-            self.bench_times.append(infer_ms)
-
-        self.stats['done'] += 1
-        self.stats['infer_sum'] += infer_ms
-
-        top1_text = format_imagenet_label(result['top1'])
-        self.in2_top1_lbl.setText(top1_text)
-        self.in2_hint.setText(f'Top-1 分数 {result["score"]:+d} · 板端推理 {infer_ms} ms · 总耗时 {elapsed:.0f} ms')
+        self.top1_lbl.setText(label_only)
+        self.top1_sub.setText(f'Class #{res["top1"]}  ·  INT8 Logit Score: {res["score"]:+d}  ·  Source: {src_name}')
+        self.kpi_latency.setText(f'{infer_ms:,} ms')
+        self.kpi_latency.setStyleSheet(f'color: {p["accent"]}; font-size: 20px; font-weight: 700;')
 
         for i in range(5):
-            if i < len(result['top5']):
-                cid = result['top5'][i]
-                sc = result['top5_scores'][i]
-                self.in2_name_labels[i].setText(f'Top-{i + 1}  {format_imagenet_label(cid)}')
-                self.in2_score_labels[i].setText(f'{sc:+d}')
-                self.in2_bars[i].setValue(max(0, min(255, sc + 128)))
+            if i < len(res['top5']):
+                cid = res['top5'][i]
+                sc = res['top5_scores'][i]
+                self.top5_names[i].setText(f'{i + 1}.  {format_label(cid)}  (#{cid})')
+                self.top5_scores[i].setText(f'{sc:+d}')
+                self.top5_bars[i].setValue(max(0, min(255, sc + 128)))
             else:
-                self.in2_name_labels[i].setText(f'Top-{i + 1}  —')
-                self.in2_score_labels[i].setText('—')
-                self.in2_bars[i].setValue(0)
+                self.top5_names[i].setText(f'{i + 1}.  —')
+                self.top5_scores[i].setText('—')
+                self.top5_bars[i].setValue(0)
 
-        self._record_history('IN2', pending, top1_text, f'{result["score"]:+d}', infer_ms, elapsed, highlight=True)
-        self._after_inference_common(pending, top1_text, infer_ms, elapsed)
-
-    def _record_history(self, model_short, pending, label, score_txt, infer_ms, elapsed, highlight=False):
-        timestamp = datetime.datetime.now().astimezone().isoformat(timespec='milliseconds')
-        record = [
-            timestamp, model_short, pending['mode'], pending['name'],
-            label, score_txt, infer_ms, round(elapsed, 1),
-        ]
-        self.history.append(record)
-        if self.recording:
-            try:
-                self.rec_writer.writerow(record)
-                self.rec_file.flush()
-            except OSError as exc:
-                self._stop_record()
-                self._log(f'记录写入失败：{exc}', True)
-
+        ts = datetime.datetime.now().strftime('%H:%M:%S')
+        rec = [ts, p['short'], src_name, top1_full, f'{res["score"]:+d}', f'{infer_ms} ms']
+        self.history.insert(0, rec)
         self.table.insertRow(0)
-        row_values = [
-            timestamp[11:19], model_short, pending['name'],
-            label, score_txt, f'{infer_ms} / {elapsed:.0f} ms',
-        ]
-        for col, value in enumerate(row_values):
-            item = QTableWidgetItem(value)
-            item.setToolTip(str(value))
-            if col == 3:
-                item.setForeground(QColor('#16836c' if highlight else '#6e87a2'))
+        for col, val in enumerate(rec):
+            item = QTableWidgetItem(val)
+            if col == 1:
+                item.setForeground(QColor(p['accent']))
+            elif col == 5:
+                item.setForeground(QColor('#f8fafc'))
             self.table.setItem(0, col, item)
-        if self.table.rowCount() > 300:
-            self.table.removeRow(300)
-        self.tabs.setTabText(0, f'结果历史  {len(self.history)}')
-
-    def _after_inference_common(self, pending, label, infer_ms, elapsed):
-        self._update_stats()
-        self._log(f'[{self.profile["short"]}] {pending["name"]} → {label} | 板端 {infer_ms} ms / 总 {elapsed:.0f} ms')
-        if pending['mode'] == 'selftest':
-            self._log(f'设备自检通过：推理 {infer_ms} ms，收发耗时 {elapsed:.0f} ms')
-        if pending['mode'] == 'benchmark' and self.bench_count >= 5:
-            avg = sum(self.bench_times) / len(self.bench_times)
-            fps = 1000.0 / avg if avg > 0 else 0.0
-            self._stop()
-            self._log(f'推理基准完成：5 次平均板端推理 {avg:.1f} ms（约 {fps:.2f} FPS）')
-        self.footer.setText(f'{pending["name"]}  ·  {label}  ·  板端 {infer_ms} ms')
+        self.tabs.setTabText(0, f'History ({len(self.history)})')
         self._sync_controls()
 
-    def _update_stats(self):
-        done = self.stats['done']
-        self.metric_done.setText(str(done))
-        self.metric_infer.setText(f'{self.stats["infer_sum"] / done:.0f} ms' if done else '—')
-        self.metric_err.setText(str(self.stats['err']))
-
-    def _error(self, message):
-        self.stats['err'] += 1
-        self._update_stats()
-        self._log(message, True)
-        self.footer.setText(message)
-
-    def _fail_pending(self, message):
-        self.pending = None
-        self._set_waiting_ui('推理未完成', '请查看运行日志')
-        self._error(message)
-        self._sync_controls()
-
-    def _start_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, '选择图片文件夹', str(Path.home()))
-        if not folder:
-            return
-        self.folder_imgs = sorted(
-            p for p in Path(folder).iterdir() if p.is_file() and p.suffix.lower() in IMG_EXTS
-        )
-        if not self.folder_imgs:
-            QMessageBox.information(self, '批量推理', '该文件夹内没有支持的图片。')
-            return
-        self.folder_idx = 0
-        self._start_mode('folder')
-
-    def _start_loop(self):
-        if not self.image_path:
-            return
-        self.loop_data = self._load(self.image_path)
-        if self.loop_data is not None:
-            self._start_mode('loop')
-
-    def _start_cam(self):
-        if not self.camera_available:
-            return
-        import cv2
-        self._cap = cv2.VideoCapture(0)
-        if not self._cap.isOpened():
-            self._cap.release()
-            self._cap = None
-            QMessageBox.warning(self, '摄像头', '无法打开 Mac 摄像头，请检查权限。')
-            return
-        self._cam_frame = 0
-        self._start_mode('camera')
-
-    def _start_mode(self, mode):
-        if not self.conn:
-            return
-        self._mode = mode
-        interval = 30 if mode in ('camera', 'esp_cam_live') else 500
-        self._stimer.start(interval)
-        self._sync_controls()
-        self._log(f'开始{MODES[mode]}推理 [{self.profile["short"]}]')
-        self._tick()
-
-    def _tick(self):
-        if self.pending or not self.conn:
-            return
-        if self._mode == 'esp_cam_live':
-            self._esp_cam_frame += 1
-            self._send_esp_cam_cmd(f'ESP32实时 #{self._esp_cam_frame:04d}', 'esp_cam_live')
-        elif self._mode == 'folder':
-            if self.folder_idx >= len(self.folder_imgs):
-                self._stop()
-                self.footer.setText(f'批量推理已完成，共处理 {len(self.folder_imgs)} 张图片')
-                return
-            path = self.folder_imgs[self.folder_idx]
-            self.folder_idx += 1
-            self.mode_label.setText(f'批量 {self.folder_idx} / {len(self.folder_imgs)}')
-            if self._show_image(path):
-                data = self._load(path)
-                if data is not None:
-                    self._write(data, path.name, 'folder')
-            else:
-                self._error(f'跳过无法读取的图片：{path.name}')
-        elif self._mode == 'loop':
-            self._write(self.loop_data, Path(self.image_path).name, 'loop')
-        elif self._mode == 'benchmark':
-            self._write(self.loop_data, f'基准 #{self.bench_count + 1}', 'benchmark')
-        elif self._mode == 'camera' and self._cap:
-            import cv2
-            ok, frame = self._cap.read()
-            if not ok:
-                self._error('Mac 摄像头读取失败')
-                self._stop()
-                return
-            image = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-            self.prev.show_image(image)
-            self._cam_frame += 1
-            p = self.profile
-            name = f'Mac摄像头 #{self._cam_frame:04d}'
-            self.ilbl.setText(name)
-            self.image_info.setText(f'{image.width} × {image.height} → {p["w"]} × {p["h"]}')
-            raw = image.resize((p['w'], p['h']), Image.Resampling.BILINEAR).tobytes()
-            self._write(bytes((b - 128) & 0xFF for b in raw), name, 'camera')
-
-    def _stop(self):
-        was_running = self._mode is not None
-        was_stream = self._mode == 'esp_cam_live'
-        self._stimer.stop()
-        if self._cap:
-            self._cap.release()
-            self._cap = None
-        self._mode = None
-        if was_stream and self.conn and self.sp:
-            try:
-                self.sp.write(CMD_ESP_STREAM_OFF)
-                self.sp.flush()
-            except (SerialException, OSError):
-                pass
-        if was_running:
-            self._log('连续推理已停止' + ('，等待当前帧返回' if self.pending else ''))
-        self._sync_controls()
-
-    def _export(self):
+    def _export_csv(self):
         if not self.history:
             return
-        default = Path.home() / f'MCUNet_结果_{datetime.datetime.now():%Y%m%d_%H%M%S}.csv'
-        path, _ = QFileDialog.getSaveFileName(self, '导出推理记录', str(default), 'CSV (*.csv)')
+        default_name = f'MCUNet_ESP32_Demo_{datetime.datetime.now().strftime("%Y%m%d_%H%M%S")}.csv'
+        path, _ = QFileDialog.getSaveFileName(self, 'Export CSV', str(Path.home() / 'Desktop' / default_name), 'CSV (*.csv)')
         if not path:
             return
-        if not Path(path).suffix:
-            path += '.csv'
-        try:
-            with open(path, 'w', newline='', encoding='utf-8-sig') as output:
-                writer = csv.writer(output)
-                writer.writerow(CSV_FIELDS)
-                writer.writerows(self.history)
-            self._log(f'已导出 {len(self.history)} 条记录：{path}')
-            self.footer.setText(f'已导出 {len(self.history)} 条记录至 {Path(path).name}')
-        except OSError as exc:
-            QMessageBox.warning(self, '导出失败', str(exc))
+        with open(path, 'w', encoding='utf-8-sig', newline='') as f:
+            w = csv.writer(f)
+            w.writerow(['Time', 'Model', 'Source', 'Top-1 Prediction', 'Score', 'Latency'])
+            w.writerows(self.history)
+        self._log(f'Exported {len(self.history)} rows -> {path}')
 
-    def _toggle_record(self):
-        if self.recording:
-            self._stop_record()
-            return
-        default = Path.home() / f'MCUNet_实时记录_{datetime.datetime.now():%Y%m%d_%H%M%S}.csv'
-        path, _ = QFileDialog.getSaveFileName(self, '实时记录到 CSV', str(default), 'CSV (*.csv)')
-        if not path:
-            return
-        if not Path(path).suffix:
-            path += '.csv'
-        try:
-            self.rec_file = open(path, 'w', newline='', encoding='utf-8-sig')
-            self.rec_writer = csv.writer(self.rec_file)
-            self.rec_writer.writerow(CSV_FIELDS)
-            self.rec_file.flush()
-            self.recording = True
-            self.recbtn.setText('● 停止记录')
-            self.recpath_lbl.setText(f'正在实时写入：{path}')
-            self._log(f'已开启实时记录：{path}')
-        except OSError as exc:
-            self._stop_record()
-            QMessageBox.warning(self, '记录失败', str(exc))
-
-    def _stop_record(self):
-        if self.rec_file:
-            self.rec_file.close()
-        self.rec_file = self.rec_writer = None
-        self.recording = False
-        self.recbtn.setText('实时记录…')
-        self.recpath_lbl.setText('可导出本次会话的推理结果（支持 VWW 与 ImageNet IN2）。')
-
-    def _clear_view(self):
-        if self.tabs.currentIndex() == 1:
-            self.log.clear()
-            return
-        if self.pending or self._mode:
-            self.footer.setText('请先停止推理并等待当前结果，再清空历史。')
-            return
+    def _clear_history(self):
         self.history.clear()
         self.table.setRowCount(0)
-        self.stats = {'done': 0, 'person': 0, 'no_person': 0, 'err': 0, 'infer_sum': 0}
-        self._update_stats()
-        self.tabs.setTabText(0, '结果历史  0')
-        self._set_waiting_ui('等待下一帧', '本次会话统计已清空')
-        for label, bar in zip(self.score_labels, self.score_bars):
-            label.setText('—')
-            bar.setValue(0)
-        for i in range(5):
-            self.in2_name_labels[i].setText(f'Top-{i + 1}  —')
-            self.in2_score_labels[i].setText('—')
-            self.in2_bars[i].setValue(0)
+        self.tabs.setTabText(0, 'History (0)')
         self._sync_controls()
 
-    def _log(self, message, err=False):
-        self.log.moveCursor(QTextCursor.End)
-        self.log.setTextColor(QColor('#bf5c65' if err else '#607888'))
-        self.log.insertPlainText(f'{datetime.datetime.now():%H:%M:%S}  {message}\n')
-        self.log.ensureCursorVisible()
-
     def closeEvent(self, event):
-        self._stop()
-        self._rt.stop()
-        self._stop_record()
-        if self.sp:
-            self.sp.close()
-        event.accept()
+        self._disconnect()
+        super().closeEvent(event)
 
 
 def main():
     app = QApplication(sys.argv)
-    app.setApplicationName('MCUNet Studio')
-    app.setStyle('Fusion')
-    app.setStyleSheet(STYLE)
-    window = MainWindow()
-    window.show()
+    app.setStyleSheet(MODERN_DARK_QSS)
+    win = StudioWindow()
+    win.show()
     sys.exit(app.exec())
 
 
