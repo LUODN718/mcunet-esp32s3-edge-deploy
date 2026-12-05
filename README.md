@@ -6,7 +6,13 @@
 [![PySide6](https://img.shields.io/badge/Desktop%20UI-PySide6-41CD52?logo=qt&logoColor=white)](desktop_ui/main.py)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-An end-to-end, hardware-verified **TinyML edge deployment engineering repository** implementing the full pipeline from PyTorch checkpoints to real-time dual-model inference on **ESP32-S3 (N16R8)** with live onboard camera streaming and a cross-platform **PySide6** desktop workbench.
+An end-to-end, hardware-verified **TinyML edge deployment engineering repository** implementing the full pipeline from PyTorch checkpoints to real-time dual-model ImageNet-1K inference (**MCUNet-in2** & **DCR2**) on **ESP32-S3 (N16R8)** with live `640×480 @ 20+ FPS` USB OTG camera streaming and a modern dark-theme **PySide6** desktop console.
+
+## Live Hardware Demo
+
+![MCUNet-in2 & DCR2 Live Hardware Demo](docs/demo.gif)
+
+> Recorded on **ESP32-S3-N16R8** over native **USB OTG** (`/dev/cu.usbmodem*`): real-time `640×480` OV2640 hardware JPEG streaming + zero-pause hot-swap between **MCUNet-in2** (`1,075 ms`, `529 KB`) and **DCR2** (`782 ms`, `467 KB`, **-27.3% latency**). Full-resolution MP4: [docs/demo.mp4](docs/demo.mp4).
 
 ---
 
@@ -41,14 +47,6 @@ An end-to-end, hardware-verified **TinyML edge deployment engineering repository
 | **Live Preview Stream (USB OTG)** | **`640×480 @ 20+ FPS`** | **`640×480 @ 20+ FPS`** | Core 0 hardware JPEG passthrough, zero stutter |
 
 ---
-
-## Live Hardware Demo
-
-Recorded on **ESP32-S3-N16R8** over native **USB OTG** (`/dev/cu.usbmodem*`) running the dark-theme **MCUNet Studio** desktop console with real-time `640×480` camera streaming and zero-pause hot-swap between **MCUNet-in2** and **DCR2**:
-
-![MCUNet-in2 & DCR2 Live Hardware Demo](docs/demo.gif)
-
-> Full-resolution MP4 recording: [docs/demo.mp4](docs/demo.mp4) *(1.6 MB)*
 
 ### Wire Protocol (Native USB OTG `USB-Serial/JTAG`)
 
