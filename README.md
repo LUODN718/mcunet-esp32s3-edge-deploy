@@ -46,7 +46,9 @@ An end-to-end, hardware-verified **TinyML edge deployment engineering repository
 
 Recorded on **ESP32-S3-N16R8** over native **USB OTG** (`/dev/cu.usbmodem*`) running the dark-theme **MCUNet Studio** desktop console with real-time `640×480` camera streaming and zero-pause hot-swap between **MCUNet-in2** and **DCR2**:
 
-- **Live Demo Video**: [docs/demo.mp4](docs/demo.mp4) *(1.6 MB MP4 — click to watch on GitHub or download)*
+![MCUNet-in2 & DCR2 Live Hardware Demo](docs/demo.gif)
+
+> Full-resolution MP4 recording: [docs/demo.mp4](docs/demo.mp4) *(1.6 MB)*
 
 ### Wire Protocol (Native USB OTG `USB-Serial/JTAG`)
 
